@@ -1,5 +1,8 @@
 """Small, guarded acknowledgement reactions; never replace an owner's reaction."""
 
+import gzip
+import json
+
 from telethon.tl.functions.messages import (
     GetAvailableReactionsRequest,
     SendReactionRequest,
@@ -8,6 +11,32 @@ from telethon.tl.functions.messages import (
     GetStickerSetRequest,
 )
 from telethon.tl.types import ReactionEmoji, ReactionCustomEmoji, InputStickerSetShortName
+
+
+async def document_is_static(ns, doc):
+    if doc.mime_type in {"image/webp", "image/png", "image/jpeg"}:
+        return not any(type(a).__name__ == "DocumentAttributeAnimated" for a in doc.attributes)
+    if doc.mime_type != "application/x-tgsticker":
+        return False
+    # Static vector emoji also use TGS. Inspect animation properties, not MIME alone.
+    data = await ns["safe_call"](ns["ctx"].client.download_media, doc,
+        file=bytes, operation_type="api")
+    if not isinstance(data, bytes) or len(data) > 256_000:
+        return False
+    try:
+        vector = json.loads(gzip.decompress(data))
+    except (ValueError, OSError):
+        return False
+    def moving(value):
+        if isinstance(value, dict):
+            if value.get("a") == 1 or "tm" in value or isinstance(value.get("x"), str):
+                return True
+            return any(moving(v) for v in value.values())
+        return isinstance(value, list) and any(moving(v) for v in value)
+    start, end = vector.get("ip", 0), vector.get("op", 1)
+    layers = vector.get("layers", [])
+    return bool(layers) and not moving(vector) and all(
+        layer.get("ip", start) <= start and layer.get("op", end) >= end for layer in layers)
 
 
 async def read_reactions(ns, group, message_id):
@@ -36,8 +65,7 @@ async def read_reactions(ns, group, message_id):
         for document_id in custom:
             doc = by_id.get(document_id)
             custom_details.append({"id": document_id, "mime_type": getattr(doc, "mime_type", None),
-                "static": bool(doc and doc.mime_type in {"image/webp", "image/png", "image/jpeg"}
-                    and not any(type(a).__name__ == "DocumentAttributeAnimated" for a in doc.attributes))})
+                "static": bool(doc and await document_is_static(ns, doc))})
             own.append(next((getattr(a, "alt", "") for a in getattr(doc, "attributes", [])
                              if type(a).__name__ == "DocumentAttributeCustomEmoji"), "custom"))
     return {"message_id": message_id, "own_reactions": own,
@@ -51,13 +79,10 @@ async def dog_document(ns):
     pack = await ns["safe_call"](ns["ctx"].client,
         GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name="StaticEmoji"), hash=0),
         operation_type="api")
-    still = [doc.id for doc in getattr(pack, "documents", [])
-        if doc.mime_type in {"image/webp", "image/png", "image/jpeg"}
-        and not any(type(a).__name__ == "DocumentAttributeAnimated" for a in doc.attributes)
-        and any(type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
-                for a in doc.attributes)]
-    if still:
-        return min(still)
+    for doc in sorted(getattr(pack, "documents", []), key=lambda d: d.id):
+        if (any(type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
+                for a in doc.attributes) and await document_is_static(ns, doc)):
+            return doc.id
     result = await ns["safe_call"](ns["ctx"].client,
         SearchCustomEmojiRequest(emoticon="🐶", hash=0), operation_type="api")
     ids = sorted(set(getattr(result, "document_id", [])))[:300]
@@ -66,13 +91,10 @@ async def dog_document(ns):
     for offset in range(0, len(ids), 100):
         docs = await ns["safe_call"](ns["ctx"].client,
             GetCustomEmojiDocumentsRequest(document_id=ids[offset:offset + 100]), operation_type="api")
-        matches = [doc.id for doc in docs
-            if doc.mime_type in {"image/webp", "image/png", "image/jpeg"}
-            and not any(type(a).__name__ == "DocumentAttributeAnimated" for a in doc.attributes)
-            and any(type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
-                    for a in doc.attributes)]
-        if matches:
-            return min(matches)
+        for doc in sorted(docs, key=lambda d: d.id):
+            if (any(type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
+                    for a in doc.attributes) and await document_is_static(ns, doc)):
+                return doc.id
     raise ValueError("static_dog_custom_emoji_unavailable")
 
 

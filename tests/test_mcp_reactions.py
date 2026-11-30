@@ -15,7 +15,7 @@ def namespace(own=None):
                 return fn
             return register
     entity = S()
-    ctx = S(client=S(get_messages=Mock()), get_manager=AsyncMock(return_value=S(
+    ctx = S(client=S(get_messages=Mock(), download_media=Mock()), get_manager=AsyncMock(return_value=S(
         _resolve_read_entity=AsyncMock(return_value=entity),
         _resolve_target_entity=AsyncMock(return_value=entity))))
     reactions = None if own is None else S(results=[S(reaction=S(emoticon=own), chosen_order=0)])
@@ -167,3 +167,15 @@ async def test_official_still_dog_pack_avoids_looping_search():
     assert await dog_document(ns) == 123
     assert ns['safe_call'].await_count == 1
     assert type(ns['safe_call'].call_args.args[1]).__name__ == 'GetStickerSetRequest'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('animated,expected', [(False, True), (True, False)])
+async def test_tgs_static_vector_checks_actual_properties(animated, expected):
+    import gzip, json
+    from mcp_reactions import document_is_static
+    ns, _ = namespace()
+    vector = {'ip': 0, 'op': 60, 'layers': [{'ip': 0, 'op': 60,
+              'ks': {'p': {'a': int(animated), 'k': [0, 0]}}}]}
+    ns['safe_call'].return_value = gzip.compress(json.dumps(vector).encode())
+    assert await document_is_static(ns, S(mime_type='application/x-tgsticker')) is expected
