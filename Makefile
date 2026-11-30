@@ -43,7 +43,8 @@ check-env:
 # Install dependencies
 install:
 	@echo "Installing dependencies..."
-	pip install -r requirements.txt
+	python -m pip install -r requirements.txt
+	python scripts/check_protocol_compatibility.py
 
 # Set up required directories
 setup-dirs:

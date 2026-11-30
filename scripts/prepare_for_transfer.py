@@ -201,6 +201,7 @@ def create_setup_script(transfer_dir):
     print("\n📝 Создание скрипта быстрой настройки...")
     
     setup_script = """#!/bin/bash
+set -euo pipefail
 # Скрипт быстрой настройки tg-mcp
 
 echo "🚀 Быстрая настройка tg-mcp"
@@ -220,8 +221,9 @@ fi
 
 # Установка зависимостей
 echo "📥 Установка зависимостей..."
-pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python scripts/check_protocol_compatibility.py
 
 # Создание директорий
 echo "📁 Создание необходимых директорий..."
