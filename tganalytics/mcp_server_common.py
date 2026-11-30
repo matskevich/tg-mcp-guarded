@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from functools import lru_cache
 from typing import Any
 from pathlib import Path
 
@@ -87,6 +88,31 @@ def _is_pid_alive(pid: Any) -> bool:
     return True
 
 
+@lru_cache(maxsize=1)
+def _linux_boot_clock() -> tuple[int, int]:
+    boot = next(line.split()[1] for line in Path('/proc/stat').read_text().splitlines()
+                if line.startswith('btime '))
+    return int(boot), int(os.sysconf('SC_CLK_TCK'))
+
+
+def _proc_field(pid: int, field: str) -> str:
+    """Read Linux process identity without forking while holding the registry lock.
+
+    Keep the existing ps lstart format so claims from running older consumers
+    remain comparable. A missing/unsupported procfs falls back to ps below.
+    """
+    if field == 'lstart=':
+        # comm may contain spaces and closing parentheses; fields after the last
+        # ')' start at field 3. starttime is field 22, in ticks since boot.
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        boot, hz = _linux_boot_clock()
+        return time.strftime('%a %b %e %H:%M:%S %Y',
+                             time.localtime(boot + int(fields[19]) / hz))
+    if field == 'command=':
+        return Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace').strip()
+    return ''
+
+
 def _ps_field(pid: Any, field: str) -> str:
     try:
         value = int(pid)
@@ -94,6 +120,13 @@ def _ps_field(pid: Any, field: str) -> str:
         return ""
     if value <= 0:
         return ""
+    if sys.platform.startswith('linux'):
+        try:
+            result = _proc_field(value, field)
+            if result:
+                return result
+        except (OSError, ValueError, IndexError, StopIteration):
+            pass
     try:
         proc = subprocess.run(
             ["ps", "-o", field, "-p", str(value)],
