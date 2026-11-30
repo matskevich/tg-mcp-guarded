@@ -88,7 +88,7 @@ async def test_dog_uses_verified_custom_emoji_and_normal_approval():
         if type(request).__name__ == 'SearchCustomEmojiRequest':
             return S(document_id=[99, 10])
         if type(request).__name__ == 'GetCustomEmojiDocumentsRequest':
-            return [S(id=10, attributes=[DocumentAttributeCustomEmoji(
+            return [S(id=10, mime_type="image/webp", attributes=[DocumentAttributeCustomEmoji(
                 alt='🐶', stickerset=InputStickerSetEmpty())])]
         if kw['operation_type'] == 'group_msg':
             assert isinstance(request.reaction[0], ReactionCustomEmoji)
@@ -111,7 +111,43 @@ async def test_custom_reaction_readback_resolves_actual_dog_alt():
     ns, _ = namespace()
     ns['safe_call'].side_effect = [
         S(id=42, reactions=S(results=[S(reaction=ReactionCustomEmoji(document_id=10), chosen_order=0)])),
-        [S(id=10, attributes=[DocumentAttributeCustomEmoji(alt='🐶', stickerset=InputStickerSetEmpty())])]]
+        [S(id=10, mime_type="image/webp", attributes=[DocumentAttributeCustomEmoji(alt='🐶', stickerset=InputStickerSetEmpty())])]]
     result = await read_reactions(ns, '20', 42)
     assert result['own_reactions'] == ['🐶']
     assert result['own_custom_emoji_ids'] == [10]
+
+
+@pytest.mark.asyncio
+async def test_static_dog_selected_and_existing_looping_dog_migrated():
+    from telethon.tl.types import DocumentAttributeCustomEmoji, InputStickerSetEmpty, ReactionCustomEmoji
+    from mcp_reactions import dog_document
+    ns, fn = namespace()
+    def doc(i, mime):
+        return S(id=i, mime_type=mime, attributes=[DocumentAttributeCustomEmoji(
+            alt='🐶', stickerset=InputStickerSetEmpty())])
+    async def call(*args, **kw):
+        request = args[1]
+        name = type(request).__name__
+        if name == 'SearchCustomEmojiRequest':
+            return S(document_id=[10, 99])
+        if name == 'GetCustomEmojiDocumentsRequest':
+            return [doc(10, 'application/x-tgsticker')] if request.document_id == [10] else [doc(10, 'application/x-tgsticker'), doc(99, 'image/webp')]
+        if name == 'SendReactionRequest':
+            assert request.reaction[0].document_id == 99
+            return S()
+        return S(id=42, reactions=S(results=[S(reaction=ReactionCustomEmoji(document_id=10), chosen_order=0)]))
+    ns['safe_call'].side_effect = call
+    assert await dog_document(ns) == 99
+    result = await fn('20', 42, '🐶', dry_run=False, confirm=True)
+    assert result['written']
+
+
+@pytest.mark.asyncio
+async def test_animated_only_search_is_explicit_gap_not_animation_fallback():
+    from telethon.tl.types import DocumentAttributeCustomEmoji, InputStickerSetEmpty
+    from mcp_reactions import dog_document
+    ns, _ = namespace()
+    ns['safe_call'].side_effect = [S(document_id=[10]), [S(id=10, mime_type='video/webm',
+        attributes=[DocumentAttributeCustomEmoji(alt='🐶', stickerset=InputStickerSetEmpty())])]]
+    with pytest.raises(ValueError, match='static_dog_custom_emoji_unavailable'):
+        await dog_document(ns)

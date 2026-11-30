@@ -19,6 +19,7 @@ async def read_reactions(ns, group, message_id):
     reactions = getattr(message, "reactions", None)
     own = []
     custom = []
+    custom_details = []
     for item in (reactions.results if reactions else []):
         if item.chosen_order is None:
             continue
@@ -33,10 +34,13 @@ async def read_reactions(ns, group, message_id):
         by_id = {doc.id: doc for doc in docs}
         for document_id in custom:
             doc = by_id.get(document_id)
+            custom_details.append({"id": document_id, "mime_type": getattr(doc, "mime_type", None),
+                "static": bool(doc and doc.mime_type in {"image/webp", "image/png", "image/jpeg"}
+                    and not any(type(a).__name__ == "DocumentAttributeAnimated" for a in doc.attributes))})
             own.append(next((getattr(a, "alt", "") for a in getattr(doc, "attributes", [])
                              if type(a).__name__ == "DocumentAttributeCustomEmoji"), "custom"))
     return {"message_id": message_id, "own_reactions": own,
-            "own_custom_emoji_ids": custom, "observed": True}
+            "own_custom_emoji_ids": custom, "own_custom_emoji": custom_details, "observed": True}
 
 
 async def dog_document(ns):
@@ -44,17 +48,20 @@ async def dog_document(ns):
     await ns["ctx"].get_manager()
     result = await ns["safe_call"](ns["ctx"].client,
         SearchCustomEmojiRequest(emoticon="🐶", hash=0), operation_type="api")
-    ids = sorted(set(getattr(result, "document_id", [])))[:20]
+    ids = sorted(set(getattr(result, "document_id", [])))[:300]
     if not ids:
         raise ValueError("dog_custom_emoji_unavailable")
-    docs = await ns["safe_call"](ns["ctx"].client,
-        GetCustomEmojiDocumentsRequest(document_id=ids), operation_type="api")
-    matches = [doc.id for doc in docs if any(
-        type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
-        for a in doc.attributes)]
-    if not matches:
-        raise ValueError("dog_custom_emoji_not_verified")
-    return min(matches)
+    for offset in range(0, len(ids), 100):
+        docs = await ns["safe_call"](ns["ctx"].client,
+            GetCustomEmojiDocumentsRequest(document_id=ids[offset:offset + 100]), operation_type="api")
+        matches = [doc.id for doc in docs
+            if doc.mime_type in {"image/webp", "image/png", "image/jpeg"}
+            and not any(type(a).__name__ == "DocumentAttributeAnimated" for a in doc.attributes)
+            and any(type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
+                    for a in doc.attributes)]
+        if matches:
+            return min(matches)
+    raise ValueError("static_dog_custom_emoji_unavailable")
 
 
 
@@ -109,7 +116,12 @@ def register_actions(ns):
         if duplicate:
             return ns["_blocked"]("duplicate action blocked", retry_after_sec=retry)
         observed = await read_reactions(ns, group, message_id)
-        if observed["own_reactions"]:
+        # The owner may request migration from our looping dog to a still dog.
+        # Preserve every other existing reaction, including mixed human choices.
+        migrate_looping_dog = (emoji == "🐶" and observed["own_reactions"] == ["🐶"]
+            and len(observed.get("own_custom_emoji", [])) == 1
+            and observed["own_custom_emoji"][0]["static"] is False)
+        if observed["own_reactions"] and not migrate_looping_dog:
             return {"success": True, "written": False, "preserved_existing": True, **observed}
         manager = await ns["ctx"].get_manager()
         entity = await manager._resolve_target_entity(group)

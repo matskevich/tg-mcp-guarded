@@ -152,3 +152,8 @@ unknown-effect guards as ordinary acknowledgements. it buys no emoji or stars.
 `custom_acknowledgements`; readback resolves the actual custom emoji alt and id.
 existing owner reactions remain untouched. an unsupported custom reaction is an
 explicit capability error, never a separate text acknowledgement.
+
+Dog acknowledgements select a still image emoji (webp/png/jpeg), rejecting animated
+TGS/video documents. An existing single animated dog can be migrated to the still
+dog; unrelated or mixed existing owner reactions are preserved. Readback includes
+the actual document MIME type and static flag.
