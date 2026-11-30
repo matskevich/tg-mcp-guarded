@@ -142,3 +142,13 @@ idempotency and process guards. unknown writes must be reconciled with
 provided. `tg_get_available_reactions` checks active standard emoji without
 purchasing custom reactions. consumers must verify their own account/catalog
 and independent readback before calling the extension live.
+
+### playful acknowledgements
+
+`tg_acknowledge_message(emoji="🐶")` resolves and verifies a dog custom emoji,
+then uses the same exact-action approval, account, target, idempotency and
+unknown-effect guards as ordinary acknowledgements. it buys no emoji or stars.
+`tg_get_available_reactions` reports the resolved document id under
+`custom_acknowledgements`; readback resolves the actual custom emoji alt and id.
+existing owner reactions remain untouched. an unsupported custom reaction is an
+explicit capability error, never a separate text acknowledgement.

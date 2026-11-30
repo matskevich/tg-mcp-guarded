@@ -3,8 +3,10 @@
 from telethon.tl.functions.messages import (
     GetAvailableReactionsRequest,
     SendReactionRequest,
+    SearchCustomEmojiRequest,
+    GetCustomEmojiDocumentsRequest,
 )
-from telethon.tl.types import ReactionEmoji
+from telethon.tl.types import ReactionEmoji, ReactionCustomEmoji
 
 
 async def read_reactions(ns, group, message_id):
@@ -15,9 +17,45 @@ async def read_reactions(ns, group, message_id):
     if not message or getattr(message, "id", None) != message_id:
         raise ValueError("reaction_message_unavailable")
     reactions = getattr(message, "reactions", None)
-    own = [getattr(r.reaction, "emoticon", "custom") for r in (reactions.results if reactions else [])
-           if r.chosen_order is not None]
-    return {"message_id": message_id, "own_reactions": own, "observed": True}
+    own = []
+    custom = []
+    for item in (reactions.results if reactions else []):
+        if item.chosen_order is None:
+            continue
+        reaction = item.reaction
+        if isinstance(reaction, ReactionCustomEmoji):
+            custom.append(reaction.document_id)
+        else:
+            own.append(getattr(reaction, "emoticon", "unknown"))
+    if custom:
+        docs = await ns["safe_call"](ns["ctx"].client,
+            GetCustomEmojiDocumentsRequest(document_id=custom), operation_type="api")
+        by_id = {doc.id: doc for doc in docs}
+        for document_id in custom:
+            doc = by_id.get(document_id)
+            own.append(next((getattr(a, "alt", "") for a in getattr(doc, "attributes", [])
+                             if type(a).__name__ == "DocumentAttributeCustomEmoji"), "custom"))
+    return {"message_id": message_id, "own_reactions": own,
+            "own_custom_emoji_ids": custom, "observed": True}
+
+
+async def dog_document(ns):
+    """Resolve a real dog emoji; no purchase, installation, or fallback symbol."""
+    await ns["ctx"].get_manager()
+    result = await ns["safe_call"](ns["ctx"].client,
+        SearchCustomEmojiRequest(emoticon="🐶", hash=0), operation_type="api")
+    ids = sorted(set(getattr(result, "document_id", [])))[:20]
+    if not ids:
+        raise ValueError("dog_custom_emoji_unavailable")
+    docs = await ns["safe_call"](ns["ctx"].client,
+        GetCustomEmojiDocumentsRequest(document_id=ids), operation_type="api")
+    matches = [doc.id for doc in docs if any(
+        type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
+        for a in doc.attributes)]
+    if not matches:
+        raise ValueError("dog_custom_emoji_not_verified")
+    return min(matches)
+
 
 
 def register_reads(ns):
@@ -34,7 +72,8 @@ def register_reads(ns):
         await ns["ctx"].get_manager()
         result = await ns["safe_call"](
             ns["ctx"].client, GetAvailableReactionsRequest(hash=0), operation_type="api")
-        return {"emojis": [r.reaction for r in result.reactions if not r.inactive]}
+        return {"emojis": [r.reaction for r in result.reactions if not r.inactive],
+                "custom_acknowledgements": {"🐶": await dog_document(ns)}}
 
 
 def register_actions(ns):
@@ -53,11 +92,12 @@ def register_actions(ns):
             group, dry_run=dry_run, confirm=confirm, confirmation_text=confirmation_text)
         if not ok:
             return ns["_blocked"](error or "preconditions failed")
-        if message_id <= 0 or emoji not in {"🤖", "👾", "👀"}:
+        if message_id <= 0 or emoji not in {"🤖", "👾", "👀", "🐶"}:
             return ns["_blocked"]("invalid acknowledgement message or emoji")
+        document_id = await dog_document(ns) if emoji == "🐶" else None
         action_hash = ns["_hash_payload"]({
             "action": "acknowledge_message", "target": ns["_normalize_target"](group),
-            "message_id": message_id, "emoji": emoji})
+            "message_id": message_id, "emoji": emoji, "custom_emoji_id": document_id})
         ok, error, meta = ns["_approval_gate"](
             action_hash=action_hash, dry_run=dry_run, approval_code=approval_code)
         if not ok:
@@ -77,7 +117,8 @@ def register_actions(ns):
         ns["_mark_action_executed"](action_hash)
         try:
             await ns["safe_call"](ns["ctx"].client, SendReactionRequest(
-                peer=entity, msg_id=message_id, reaction=[ReactionEmoji(emoticon=emoji)],
+                peer=entity, msg_id=message_id, reaction=[ReactionCustomEmoji(document_id=document_id) if document_id
+                          else ReactionEmoji(emoticon=emoji)],
                 big=False, add_to_recent=False), operation_type="group_msg")
         except Exception:
             return {"success": False, "reconciliation_required": True,

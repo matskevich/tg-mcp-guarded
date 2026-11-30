@@ -75,3 +75,43 @@ async def test_missing_message_is_unknown_not_empty_reactions():
     ns['safe_call'].return_value = None
     with pytest.raises(ValueError, match='unavailable'):
         await read_reactions(ns, '20', 42)
+
+
+@pytest.mark.asyncio
+async def test_dog_uses_verified_custom_emoji_and_normal_approval():
+    from telethon.tl.types import DocumentAttributeCustomEmoji, InputStickerSetEmpty, ReactionCustomEmoji
+    ns, fn = namespace()
+    calls = []
+    async def call(*args, **kw):
+        request = args[1]
+        calls.append(type(request).__name__)
+        if type(request).__name__ == 'SearchCustomEmojiRequest':
+            return S(document_id=[99, 10])
+        if type(request).__name__ == 'GetCustomEmojiDocumentsRequest':
+            return [S(id=10, attributes=[DocumentAttributeCustomEmoji(
+                alt='🐶', stickerset=InputStickerSetEmpty())])]
+        if kw['operation_type'] == 'group_msg':
+            assert isinstance(request.reaction[0], ReactionCustomEmoji)
+            assert request.reaction[0].document_id == 10
+            ns['_mark_action_executed'].assert_called_once()
+            return S()
+        return S(id=42, reactions=None)
+    ns['safe_call'].side_effect = call
+    preview = await fn('20', 42, '🐶')
+    assert preview['dry_run']
+    assert 'SendReactionRequest' not in calls
+    result = await fn('20', 42, '🐶', dry_run=False, confirm=True, approval_code='test')
+    assert result['success'] and result['written']
+    assert calls.count('SendReactionRequest') == 1
+
+
+@pytest.mark.asyncio
+async def test_custom_reaction_readback_resolves_actual_dog_alt():
+    from telethon.tl.types import DocumentAttributeCustomEmoji, InputStickerSetEmpty, ReactionCustomEmoji
+    ns, _ = namespace()
+    ns['safe_call'].side_effect = [
+        S(id=42, reactions=S(results=[S(reaction=ReactionCustomEmoji(document_id=10), chosen_order=0)])),
+        [S(id=10, attributes=[DocumentAttributeCustomEmoji(alt='🐶', stickerset=InputStickerSetEmpty())])]]
+    result = await read_reactions(ns, '20', 42)
+    assert result['own_reactions'] == ['🐶']
+    assert result['own_custom_emoji_ids'] == [10]
