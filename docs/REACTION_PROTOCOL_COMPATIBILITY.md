@@ -20,3 +20,7 @@ the pinned version and actual constructors without opening a session. pair pip
 with the same python interpreter. a failed check stops installation; it is not
 an empty telegram result. real account/target reads and guarded write acceptance
 remain separate from this offline check.
+
+the requirements-only preflight rejects a stale checkout pin below 1.46 before
+pip runs. this prevents a failed check from occurring only after downgrading a
+working environment. post-install checking still validates the actual imports.

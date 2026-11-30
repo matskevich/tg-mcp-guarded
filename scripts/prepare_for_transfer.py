@@ -221,6 +221,7 @@ fi
 
 # Установка зависимостей
 echo "📥 Установка зависимостей..."
+python scripts/check_protocol_compatibility.py --requirements-only
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 python scripts/check_protocol_compatibility.py
