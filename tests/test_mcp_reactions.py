@@ -85,6 +85,8 @@ async def test_dog_uses_verified_custom_emoji_and_normal_approval():
     async def call(*args, **kw):
         request = args[1]
         calls.append(type(request).__name__)
+        if type(request).__name__ == 'GetStickerSetRequest':
+            return S(documents=[])
         if type(request).__name__ == 'SearchCustomEmojiRequest':
             return S(document_id=[99, 10])
         if type(request).__name__ == 'GetCustomEmojiDocumentsRequest':
@@ -128,6 +130,8 @@ async def test_static_dog_selected_and_existing_looping_dog_migrated():
     async def call(*args, **kw):
         request = args[1]
         name = type(request).__name__
+        if name == 'GetStickerSetRequest':
+            return S(documents=[])
         if name == 'SearchCustomEmojiRequest':
             return S(document_id=[10, 99])
         if name == 'GetCustomEmojiDocumentsRequest':
@@ -147,7 +151,19 @@ async def test_animated_only_search_is_explicit_gap_not_animation_fallback():
     from telethon.tl.types import DocumentAttributeCustomEmoji, InputStickerSetEmpty
     from mcp_reactions import dog_document
     ns, _ = namespace()
-    ns['safe_call'].side_effect = [S(document_id=[10]), [S(id=10, mime_type='video/webm',
+    ns['safe_call'].side_effect = [S(documents=[]), S(document_id=[10]), [S(id=10, mime_type='video/webm',
         attributes=[DocumentAttributeCustomEmoji(alt='🐶', stickerset=InputStickerSetEmpty())])]]
     with pytest.raises(ValueError, match='static_dog_custom_emoji_unavailable'):
         await dog_document(ns)
+
+
+@pytest.mark.asyncio
+async def test_official_still_dog_pack_avoids_looping_search():
+    from telethon.tl.types import DocumentAttributeCustomEmoji, InputStickerSetEmpty
+    from mcp_reactions import dog_document
+    ns, _ = namespace()
+    ns['safe_call'].return_value = S(documents=[S(id=123, mime_type='image/webp',
+        attributes=[DocumentAttributeCustomEmoji(alt='🐶', stickerset=InputStickerSetEmpty())])])
+    assert await dog_document(ns) == 123
+    assert ns['safe_call'].await_count == 1
+    assert type(ns['safe_call'].call_args.args[1]).__name__ == 'GetStickerSetRequest'

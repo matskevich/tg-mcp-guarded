@@ -5,8 +5,9 @@ from telethon.tl.functions.messages import (
     SendReactionRequest,
     SearchCustomEmojiRequest,
     GetCustomEmojiDocumentsRequest,
+    GetStickerSetRequest,
 )
-from telethon.tl.types import ReactionEmoji, ReactionCustomEmoji
+from telethon.tl.types import ReactionEmoji, ReactionCustomEmoji, InputStickerSetShortName
 
 
 async def read_reactions(ns, group, message_id):
@@ -46,6 +47,17 @@ async def read_reactions(ns, group, message_id):
 async def dog_document(ns):
     """Resolve a real dog emoji; no purchase, installation, or fallback symbol."""
     await ns["ctx"].get_manager()
+    # Telegram's official still-emoji pack avoids an animated global-search result.
+    pack = await ns["safe_call"](ns["ctx"].client,
+        GetStickerSetRequest(stickerset=InputStickerSetShortName(short_name="StaticEmoji"), hash=0),
+        operation_type="api")
+    still = [doc.id for doc in getattr(pack, "documents", [])
+        if doc.mime_type in {"image/webp", "image/png", "image/jpeg"}
+        and not any(type(a).__name__ == "DocumentAttributeAnimated" for a in doc.attributes)
+        and any(type(a).__name__ == "DocumentAttributeCustomEmoji" and a.alt == "🐶"
+                for a in doc.attributes)]
+    if still:
+        return min(still)
     result = await ns["safe_call"](ns["ctx"].client,
         SearchCustomEmojiRequest(emoticon="🐶", hash=0), operation_type="api")
     ids = sorted(set(getattr(result, "document_id", [])))[:300]
