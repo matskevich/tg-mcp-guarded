@@ -379,16 +379,23 @@ async def tg_auth_status() -> dict:
 @mcp.tool()
 async def tg_get_forum_topics(group: str, limit: int = 100) -> dict:
     """Read bounded forum topic ids/titles and owner access independently of actions."""
-    from telethon.tl.functions.channels import GetForumTopicsRequest, GetForumTopicsByIDRequest
+    try:
+        from telethon.tl.functions.channels import GetForumTopicsRequest, GetForumTopicsByIDRequest
+        target_field = "channel"
+    except ImportError:
+        # Newer Telegram layers moved both read methods to messages and use peer.
+        from telethon.tl.functions.messages import GetForumTopicsRequest, GetForumTopicsByIDRequest
+        target_field = "peer"
     manager = await ctx.get_manager()
     entity = await manager._resolve_target_entity(group)
-    result = await safe_call(ctx.client, GetForumTopicsRequest(channel=entity, offset_date=None,
+    target = {target_field: entity}
+    result = await safe_call(ctx.client, GetForumTopicsRequest(**target, offset_date=None,
                             offset_id=0, offset_topic=0, limit=max(1, min(limit, 100))), operation_type="api")
     # The list index can lag a rename/close; fetch current states by exact ids.
     topics = result.topics
     if topics:
         exact = await safe_call(ctx.client, GetForumTopicsByIDRequest(
-            channel=entity, topics=[t.id for t in topics]), operation_type="api")
+            **target, topics=[t.id for t in topics]), operation_type="api")
         topics = exact.topics
     return {"group": group, "forum": bool(getattr(entity, "forum", False)),
             "creator": bool(getattr(entity, "creator", False)), "count": result.count,
