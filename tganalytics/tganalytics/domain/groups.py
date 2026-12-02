@@ -1,4 +1,5 @@
 from .bot_workflow import message_button_options, public_button_options
+from .read_outcome import MessageReadError, read_error
 import logging
 import os
 from datetime import datetime, timezone
@@ -141,6 +142,8 @@ class GroupManager:
         self,
         group_identifier: Union[str, int],
         allow_users: bool = False,
+        *,
+        raise_read_errors: bool = False,
     ) -> Optional[Union[Channel, Chat, User]]:
         """Resolve a readable dialog target for history/info operations.
 
@@ -152,9 +155,14 @@ class GroupManager:
                 by_title = await self._resolve_dialog_entity_by_title(
                     group_identifier,
                     allow_users=allow_users,
+                    raise_read_errors=raise_read_errors,
                 )
                 if by_title:
                     return by_title
+                if raise_read_errors:
+                    raise MessageReadError("unavailable", "peer_unresolved", "resolve")
+            if raise_read_errors:
+                raise MessageReadError("unavailable", "invalid_peer", "resolve")
             logger.error(f"Validation failed: {error_msg}")
             return None
 
@@ -176,8 +184,12 @@ class GroupManager:
             ):
                 return entity
         except Exception as e:
+            if raise_read_errors:
+                raise read_error(e, "resolve") from None
             logger.error(f"Ошибка при разрешении группы {group_identifier}: {e}")
 
+        if raise_read_errors:
+            raise MessageReadError("unavailable", "peer_unresolved", "resolve")
         return None
 
     async def _resolve_group_entity(
@@ -257,6 +269,8 @@ class GroupManager:
         self,
         group_title: str,
         allow_users: bool = False,
+        *,
+        raise_read_errors: bool = False,
     ) -> Optional[Union[Channel, Chat, User]]:
         """
         Resolve a dialog by exact title (case-insensitive).
@@ -289,6 +303,8 @@ class GroupManager:
         try:
             return await _safe_api_call(iter_dialogs)
         except Exception as e:
+            if raise_read_errors:
+                raise read_error(e, "resolve") from None
             logger.debug(f"Не удалось резолвить группу по title '{group_title}': {e}")
             return None
 
@@ -608,10 +624,11 @@ class GroupManager:
             Список словарей с информацией о сообщениях
         """
         try:
-            entity = await self._resolve_read_entity(group_identifier, allow_users=True)
+            entity = await self._resolve_read_entity(
+                group_identifier, allow_users=True, raise_read_errors=True
+            )
             if not entity:
-                logger.error(f"Не удалось найти группу: {group_identifier}")
-                return []
+                raise MessageReadError("unavailable", "peer_unresolved", "resolve")
 
             # Функция для безопасного получения сообщений
             async def fetch_messages_safe():
@@ -633,6 +650,13 @@ class GroupManager:
                     entity,
                     **iter_kwargs,
                 ):
+                    if getattr(msg, "peer_id", None):
+                        from telethon.utils import get_peer_id
+
+                        if get_peer_id(msg.peer_id) != get_peer_id(entity):
+                            raise MessageReadError(
+                                "unavailable", "peer_mismatch", "history"
+                            )
                     # Пропускаем служебные сообщения
                     if not msg.message and not msg.media and not getattr(msg, "rich_message", None):
                         continue
@@ -659,10 +683,10 @@ class GroupManager:
             return messages
 
         except Exception as e:
-            logger.error(
-                f"Ошибка при получении сообщений группы {group_identifier}: {e}"
-            )
-            return []
+            # Do not log the target or raw provider exception on this path.
+            failure = read_error(e, "history")
+            logger.warning("History read failed: %s", failure.outcome["reason"])
+            raise failure from None
 
     @staticmethod
     def _parse_cutoff_datetime(cutoff_iso: str) -> Optional[datetime]:

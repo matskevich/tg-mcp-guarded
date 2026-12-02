@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 
 from dotenv import load_dotenv
 
@@ -18,10 +19,12 @@ os.environ.setdefault("TG_ACTION_PROCESS", "0")
 os.environ.setdefault("TG_SESSION_RUNTIME_MODE", "copy")
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
+from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 from mcp_server_common import MCPServerContext  # noqa: E402
 
 from tganalytics.infra.limiter import get_rate_limiter, safe_call  # noqa: E402
 from tganalytics.infra.metrics import snapshot  # noqa: E402
+from tganalytics.domain.read_outcome import history_result, read_error  # noqa: E402
 
 SERVER_NAME = os.environ.get("TG_MCP_SERVER_NAME", "tganalytics-read")
 ALLOW_SESSION_SWITCH = os.environ.get("TG_ALLOW_SESSION_SWITCH", "1") == "1"
@@ -74,16 +77,25 @@ async def tg_get_messages(
     max_id: int = 0,
     offset_id: int = 0,
 ) -> dict:
-    """Get messages from a Telegram dialog target (group/channel/direct chat)."""
-    manager = await ctx.get_manager()
-    messages = await manager.get_messages(
-        group,
-        limit=limit,
-        min_id=min_id,
-        max_id=max_id,
-        offset_id=offset_id,
-    )
-    return {"count": len(messages), "messages": messages}
+    """Read history; empty is not deletion. Failures are typed MCP errors, not count=0."""
+    stage = "manager"
+    try:
+        manager = await ctx.get_manager()
+        stage = "history"
+        messages = await manager.get_messages(
+            group,
+            limit=limit,
+            min_id=min_id,
+            max_id=max_id,
+            offset_id=offset_id,
+        )
+        return history_result(messages)
+    except Exception as exc:
+        failure = read_error(exc, stage)
+        # MCP isError=true prevents old count-only clients treating failure as empty.
+        raise ToolError(json.dumps({
+            "error": str(failure), "read_outcome": failure.outcome,
+        })) from None
 
 
 @mcp.tool()
