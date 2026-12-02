@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import importlib.util
+import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,103 @@ spec = importlib.util.spec_from_file_location(
 )
 receiver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(receiver)
+
+
+@pytest.mark.parametrize("out,sender,opt_in,accepted", [
+    (False, 2, False, True), (False, 2, True, True),
+    (True, 1, False, False), (True, 1, True, True),
+    (True, 2, True, False), (True, None, True, False),
+])
+def test_outgoing_requires_opt_in_and_the_authenticated_sender(out, sender, opt_in, accepted):
+    assert receiver.accepts_message(SimpleNamespace(out=out, sender_id=sender), 1, opt_in) is accepted
+
+
+@pytest.mark.asyncio
+async def test_reconcile_owner_outgoing_preserves_stream_and_deduplication(tmp_path):
+    spool = EventSpool(tmp_path / "spool.sqlite", 1, {10}, include_owner_outgoing=True)
+    spool.seed(10, 1)
+    stream = spool.stream_id
+    messages = [SimpleNamespace(id=mid, out=True, sender_id=sender,
+                date=datetime.datetime.now(datetime.timezone.utc), edit_date=None,
+                message="synthetic", media=None) for mid, sender in [(2, 1), (3, 2)]]
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=messages))
+
+    async def safe(fn, *args, **kwargs):
+        kwargs.pop("operation_type", None)
+        return await fn(*args, **kwargs)
+
+    await receiver.reconcile(client, spool, {10}, safe, True)
+    assert spool.stream_id == stream and spool.checkpoint(10) == 3
+    assert [event["message_id"] for event in spool.read(0)["events"]] == [2]
+    await receiver.reconcile(client, spool, {10}, safe, True)
+    assert len(spool.read(0)["events"]) == 1
+    spool.close()
+
+
+@pytest.mark.asyncio
+async def test_socket_reports_exact_opted_in_outgoing_account(tmp_path):
+    spool = EventSpool(tmp_path / "spool.sqlite", 1, {10})
+    with pytest.raises(ValueError, match="account mismatch"):
+        EventSocket(spool, outgoing_sender_id=2)
+    service = EventSocket(spool, outgoing_sender_id=1)
+    service.ready = True
+    path = tmp_path / "events.sock"
+    server = await service.start(path)
+    try:
+        result = await read_event_socket(str(path))
+        assert result["outgoing_sender_id"] == result["account_id"] == 1
+        assert result["events"] == []
+    finally:
+        server.close()
+        await server.wait_closed()
+        spool.close()
+
+
+def test_added_peers_survive_restart_with_account_binding(tmp_path):
+    path = tmp_path / "spool.sqlite"
+    spool = EventSpool(path, 1, {10})
+    stream = spool.stream_id
+    spool.add_peer(20, 100)
+    spool.add_peer(20, 200)
+    assert spool.checkpoint(20) == 100
+    spool.close()
+    spool = EventSpool(path, 1, {10}, restore_peers=True)
+    assert spool.peers == {10, 20}
+    assert spool.stream_id == stream
+    assert spool.checkpoint(20) == 100
+    spool.close()
+    with pytest.raises(ValueError, match="account binding"):
+        EventSpool(path, 2, {10}, restore_peers=True)
+
+
+@pytest.mark.asyncio
+async def test_socket_registers_peer_through_explicit_callback(tmp_path):
+    spool = EventSpool(tmp_path / "spool.sqlite", 1, {10})
+    calls = []
+
+    async def subscribe(peer):
+        calls.append(peer)
+        spool.add_peer(peer, 100)
+
+    service = EventSocket(spool, subscribe=subscribe)
+    service.ready = True
+    path = tmp_path / "events.sock"
+    server = await service.start(path)
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(path))
+        writer.write(json.dumps({"add_peer": 20}).encode() + b"\n")
+        await writer.drain()
+        result = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        assert result["peer_ids"] == [10, 20]
+        assert result["dynamic_peers"] is True
+        assert calls == [20]
+        assert spool.checkpoint(20) == 100
+    finally:
+        server.close()
+        await server.wait_closed()
+        spool.close()
 
 
 def payload(mid=1, peer=10, text="synthetic message"):

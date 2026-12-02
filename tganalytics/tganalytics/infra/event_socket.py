@@ -43,10 +43,14 @@ async def read_event_socket(
 
 
 class EventSocket:
-    def __init__(self, spool, transport_connected=None):
+    def __init__(self, spool, transport_connected=None, subscribe=None, *, outgoing_sender_id=None):
         self.spool = spool
         self.changed = asyncio.Condition()
         self.transport_connected = transport_connected
+        self.subscribe = subscribe
+        if outgoing_sender_id is not None and outgoing_sender_id != spool.account_id:
+            raise ValueError("outgoing account mismatch")
+        self.outgoing_sender_id = outgoing_sender_id
         self.ready = False
         self.waiters = 0
 
@@ -77,6 +81,14 @@ class EventSocket:
                 args = json.loads(line)
                 if not isinstance(args, dict):
                     raise ValueError("invalid_request")
+                if "add_peer" in args:
+                    peer = args["add_peer"]
+                    if type(peer) is not int or peer == 0 or self.subscribe is None or not self.ready:
+                        raise ValueError("subscription_unavailable")
+                    try:
+                        await self.subscribe(peer)
+                    except Exception:
+                        raise ValueError("peer_subscription_failed") from None
                 after, limit, timeout = (
                     args.get("after_seq", 0),
                     args.get("limit", 20),
@@ -114,6 +126,9 @@ class EventSocket:
                     # Consumers bind a watch to the receiver's actual scope.
                     result["account_id"] = self.spool.account_id
                     result["peer_ids"] = sorted(self.spool.peers)
+                    result["dynamic_peers"] = self.subscribe is not None
+                    if self.outgoing_sender_id is not None:
+                        result["outgoing_sender_id"] = self.outgoing_sender_id
             finally:
                 self.waiters -= 1
         except (ValueError, TypeError, asyncio.TimeoutError, asyncio.LimitOverrunError):
