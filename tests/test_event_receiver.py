@@ -19,6 +19,56 @@ receiver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(receiver)
 
 
+@pytest.mark.parametrize("out,sender,opt_in,accepted", [
+    (False, 2, False, True), (False, 2, True, True),
+    (True, 1, False, False), (True, 1, True, True),
+    (True, 2, True, False), (True, None, True, False),
+])
+def test_outgoing_requires_opt_in_and_the_authenticated_sender(out, sender, opt_in, accepted):
+    assert receiver.accepts_message(SimpleNamespace(out=out, sender_id=sender), 1, opt_in) is accepted
+
+
+@pytest.mark.asyncio
+async def test_reconcile_owner_outgoing_preserves_stream_and_deduplication(tmp_path):
+    spool = EventSpool(tmp_path / "spool.sqlite", 1, {10})
+    spool.seed(10, 1)
+    stream = spool.stream_id
+    messages = [SimpleNamespace(id=mid, out=True, sender_id=sender,
+                date=datetime.datetime.now(datetime.timezone.utc), edit_date=None,
+                message="synthetic", media=None) for mid, sender in [(2, 1), (3, 2)]]
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=messages))
+
+    async def safe(fn, *args, **kwargs):
+        kwargs.pop("operation_type", None)
+        return await fn(*args, **kwargs)
+
+    await receiver.reconcile(client, spool, {10}, safe, True)
+    assert spool.stream_id == stream and spool.checkpoint(10) == 3
+    assert [event["message_id"] for event in spool.read(0)["events"]] == [2]
+    await receiver.reconcile(client, spool, {10}, safe, True)
+    assert len(spool.read(0)["events"]) == 1
+    spool.close()
+
+
+@pytest.mark.asyncio
+async def test_socket_reports_exact_opted_in_outgoing_account(tmp_path):
+    spool = EventSpool(tmp_path / "spool.sqlite", 1, {10})
+    with pytest.raises(ValueError, match="account mismatch"):
+        EventSocket(spool, outgoing_sender_id=2)
+    service = EventSocket(spool, outgoing_sender_id=1)
+    service.ready = True
+    path = tmp_path / "events.sock"
+    server = await service.start(path)
+    try:
+        result = await read_event_socket(str(path))
+        assert result["outgoing_sender_id"] == result["account_id"] == 1
+        assert result["events"] == []
+    finally:
+        server.close()
+        await server.wait_closed()
+        spool.close()
+
+
 def test_added_peers_survive_restart_with_account_binding(tmp_path):
     path = tmp_path / "spool.sqlite"
     spool = EventSpool(path, 1, {10})
