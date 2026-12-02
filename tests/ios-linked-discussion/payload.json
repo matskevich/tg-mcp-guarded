@@ -1,0 +1,12 @@
+{
+  "schema": "synthetic-linked-discussion-payload/v1",
+  "codepoints": 12086,
+  "plain_pieces": 9,
+  "auto_url_pieces": 4,
+  "text_sha256": "690c189c81f11613b74509c870944fe3507250ae35df895871c356a8ff781a99",
+  "rich_tl_sha256": "53a4d03835bbf2bf5bb84f6b3542d13fcc06d1c8cd6bbfdf0a86e16c366ef596",
+  "rich_tl_bytes": 12244,
+  "ordinary_rich_body": "",
+  "rich_flags": 0,
+  "source": "deterministic ASCII generators and example.invalid only; TL ids from upstream4334 swift_scheme.tl"
+}

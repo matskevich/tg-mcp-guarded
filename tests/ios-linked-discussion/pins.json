@@ -1,0 +1,16 @@
+{
+  "upstream_repository": "https://github.com/TelegramMessenger/Telegram-iOS.git",
+  "upstream_revision": "4334a025cfdfcbf10ed5d98d5f07914797e7c19f",
+  "fixture_sha256": "4c42be7f1406deb77bf2453d7412e58b4b022292abe682683da37c77299b1993",
+  "baseline_sha256": "fa3b9a983d8d82c4e328d85034d49ac35ea1cede7c9748607de5cb919d496e5b",
+  "lean": {
+    "version": "4.34.1",
+    "commit_prefix": "5045d005",
+    "archive_sha256": "65f22a4f047738ec742667b3247e836a86ebf06eabc12655c3dee00637e37866"
+  },
+  "flatbuffers": {
+    "version": "24.12.23",
+    "archive_sha256": "c5cd6a605ff20350c7faa19d8eeb599df6117ea4aabd16ac58a7eb5ba82df4e7"
+  },
+  "generated_entry_count": 917
+}

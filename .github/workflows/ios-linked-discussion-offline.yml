@@ -1,0 +1,29 @@
+name: Pinned offline linked-discussion core
+on:
+  push:
+    branches: [codex/ios-linked-discussion-ci-20261202]
+    paths:
+      - '.github/workflows/ios-linked-discussion-offline.yml'
+      - 'tests/ios-linked-discussion/**'
+permissions:
+  contents: read
+concurrency:
+  group: pinned-linked-discussion-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  offline-core:
+    if: github.repository == 'matskevich/tg-mcp-guarded' && github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Checkout only test source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Actual compiler weak-let and XCTest probes
+        run: bash tests/ios-linked-discussion/run.sh probe
+      - name: Pinned sources and dependencies
+        run: bash tests/ios-linked-discussion/run.sh prepare
+      - name: Unchanged baseline then exact synthetic core fixtures
+        run: bash tests/ios-linked-discussion/run.sh test
