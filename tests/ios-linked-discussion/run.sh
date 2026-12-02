@@ -127,6 +127,7 @@ Path('evidence/generated.json').write_text(json.dumps(m,sort_keys=True,indent=2)
 print('generated entries',len(m),'manifest sha256',hashlib.sha256(Path('evidence/generated.json').read_bytes()).hexdigest())
 PY
   test -z "$(git -C upstream status --porcelain)"
+  offline /usr/bin/env LEAN_TOOLCHAIN="$lean" python3 "$HERE/model_support.py" generate
   echo '::endgroup::'
   resource
 }
@@ -134,21 +135,24 @@ tests() {
   cd "$FIXTURE_WORK"
   core="$PWD/upstream/submodules/TelegramCore"
   baseline="$core/Tests/StateSync/ChannelTooLongOpenChatTests.swift"
+  fixture="$core/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift"
+  test ! -e "$fixture"
+  offline python3 "$HERE/model_support.py" register
+  trap 'rm -f "$fixture"; offline python3 "$HERE/model_support.py" restore' EXIT
   test "$(shasum -a256 "$baseline" | cut -d' ' -f1)" = fa3b9a983d8d82c4e328d85034d49ac35ea1cede7c9748607de5cb919d496e5b
   echo '::group::unchanged upstream baseline (network denied)'
   offline /usr/bin/time -l xcrun swift test --disable-sandbox "${swiftpm_paths[@]}" --package-path "$core" \
     --scratch-path "$PWD/core-build" --skip-update --jobs 2 --filter ChannelTooLongOpenChatTests
   echo '::endgroup::'
-  fixture="$core/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift"
-  test ! -e "$fixture"
-  trap 'rm -f "$fixture"' EXIT
   cp "$HERE/LinkedDiscussionRichHistoryTests.swift" "$fixture"
   test "$(shasum -a256 "$fixture" | cut -d' ' -f1)" = 4c42be7f1406deb77bf2453d7412e58b4b022292abe682683da37c77299b1993
   echo '::group::eight exact rich/history cases and decoder negative control (network denied)'
   offline /usr/bin/time -l xcrun swift test --disable-sandbox "${swiftpm_paths[@]}" --package-path "$core" \
     --scratch-path "$PWD/core-build" --skip-update --jobs 2 --filter LinkedDiscussionRichHistoryTests
   echo '::endgroup::'
-  rm "$fixture"; trap - EXIT
+  rm "$fixture"
+  offline python3 "$HERE/model_support.py" restore
+  trap - EXIT
   test -z "$(git -C upstream status --porcelain)"
   test "$(shasum -a256 "$baseline" | cut -d' ' -f1)" = fa3b9a983d8d82c4e328d85034d49ac35ea1cede7c9748607de5cb919d496e5b
   echo 'core-only gate complete; UIKit/full bubble/intended device NOT accepted'
