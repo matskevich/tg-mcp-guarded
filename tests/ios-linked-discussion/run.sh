@@ -3,11 +3,13 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export FIXTURE_WORK="${RUNNER_TEMP:?}/linked-discussion-offline"
 export DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer
-mkdir -p "$FIXTURE_WORK"/{home,tmp,cache,evidence}
-export HOME="$FIXTURE_WORK/home"
-export TMPDIR="$FIXTURE_WORK/tmp/"
-export XDG_CACHE_HOME="$FIXTURE_WORK/cache"
-export CFFIXED_USER_HOME="$HOME"
+FIXTURE_RUNNER_HOME="${HOME:?}"
+FIXTURE_TMPDIR="$FIXTURE_WORK/tmp/"
+FIXTURE_CACHE="$FIXTURE_WORK/cache"
+FIXTURE_CONFIG="$FIXTURE_WORK/config"
+FIXTURE_SECURITY="$FIXTURE_WORK/security"
+mkdir -p "$FIXTURE_TMPDIR" "$FIXTURE_CACHE" "$FIXTURE_CONFIG" "$FIXTURE_SECURITY" "$FIXTURE_WORK/evidence"
+swiftpm_paths=(--cache-path "$FIXTURE_CACHE/swiftpm" --config-path "$FIXTURE_CONFIG/swiftpm" --security-path "$FIXTURE_SECURITY/swiftpm")
 export GIT_TERMINAL_PROMPT=0
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_SYSTEM=/dev/null
@@ -17,7 +19,7 @@ SDK="$(xcrun --sdk macosx --show-sdk-path)"
 export SDKROOT="$SDK"
 offline() {
   /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' /usr/bin/env -i \
-    HOME="$HOME" TMPDIR="$TMPDIR" XDG_CACHE_HOME="$XDG_CACHE_HOME" CFFIXED_USER_HOME="$HOME" \
+    HOME="$FIXTURE_RUNNER_HOME" TMPDIR="$FIXTURE_TMPDIR" XDG_CACHE_HOME="$FIXTURE_CACHE" \
     DEVELOPER_DIR="$DEVELOPER_DIR" SDKROOT="$SDK" PATH="$PATH" FIXTURE_WORK="$FIXTURE_WORK" \
     MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 "$@"
 }
@@ -34,6 +36,7 @@ probe() {
   uname -m; sw_vers; xcodebuild -version; xcrun swift --version
   sysctl -n hw.memsize; df -h "$FIXTURE_WORK"
   command -v cmake zstd python3 sandbox-exec
+  offline python3 -c 'import os,sys; assert os.environ["HOME"] == sys.argv[1]; print("original runner HOME preserved")' "$FIXTURE_RUNNER_HOME"
   cat > "$FIXTURE_WORK/weak.swift" <<'SWIFT'
 import Foundation
 final class WeakBox {
@@ -57,7 +60,7 @@ final class ProbeTests: XCTestCase {
     func testXCTestActuallyExecutes() { XCTAssertEqual(1 + 1, 2) }
 }
 SWIFT
-  offline xcrun swift test --disable-sandbox --package-path "$FIXTURE_WORK/probe" --skip-update --jobs 2
+  offline xcrun swift test --disable-sandbox "${swiftpm_paths[@]}" --scratch-path "$FIXTURE_WORK/probe-build" --package-path "$FIXTURE_WORK/probe" --skip-update --jobs 2
   offline python3 - <<'PY'
 import errno, socket
 try:
@@ -76,7 +79,18 @@ prepare() {
   cd "$FIXTURE_WORK"
   resource
   echo '::group::pinned dependency generation (network denied)'
-  offline /bin/bash "$PWD/upstream/submodules/TelegramApi/generate-swiftpm.sh"
+  # Match the pinned generator command/outputs, disabling only SwiftPM's nested
+  # manifest sandbox. The enclosing sandbox still denies all network access.
+  api="$PWD/upstream/submodules/TelegramApi"
+  generator_package="$PWD/upstream/build-system/SwiftTL"
+  offline xcrun swift build -c release --disable-sandbox --jobs 2 "${swiftpm_paths[@]}" --scratch-path "$FIXTURE_WORK/generator-build" --package-path "$generator_package"
+  generator="$(offline xcrun swift build -c release --disable-sandbox --jobs 2 "${swiftpm_paths[@]}" --scratch-path "$FIXTURE_WORK/generator-build" --package-path "$generator_package" --show-bin-path)/SwiftTL"
+  test ! -e "$api/Sources/SwiftPMGenerated"
+  test ! -e "$api/ObjC/SwiftPMGenerated"
+  test ! -e "$api/Tests/SwiftPMGenerated"
+  offline "$generator" "$api/swift_scheme.tl" "$api/Sources/SwiftPMGenerated" \
+    --objc-output="$api/ObjC/SwiftPMGenerated" \
+    --fixtures-output="$api/Tests/SwiftPMGenerated/SchemaFixtures.swift"
   cmake="$(command -v cmake)"
   flat="$PWD/deps/flatbuffers/flatbuffers-24.12.23"
   offline "$cmake" -S "$flat" -B "$PWD/deps/flat-build" -G 'Unix Makefiles' \
@@ -122,7 +136,7 @@ tests() {
   baseline="$core/Tests/StateSync/ChannelTooLongOpenChatTests.swift"
   test "$(shasum -a256 "$baseline" | cut -d' ' -f1)" = fa3b9a983d8d82c4e328d85034d49ac35ea1cede7c9748607de5cb919d496e5b
   echo '::group::unchanged upstream baseline (network denied)'
-  offline /usr/bin/time -l xcrun swift test --disable-sandbox --package-path "$core" \
+  offline /usr/bin/time -l xcrun swift test --disable-sandbox "${swiftpm_paths[@]}" --package-path "$core" \
     --scratch-path "$PWD/core-build" --skip-update --jobs 2 --filter ChannelTooLongOpenChatTests
   echo '::endgroup::'
   fixture="$core/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift"
@@ -131,7 +145,7 @@ tests() {
   cp "$HERE/LinkedDiscussionRichHistoryTests.swift" "$fixture"
   test "$(shasum -a256 "$fixture" | cut -d' ' -f1)" = 4c42be7f1406deb77bf2453d7412e58b4b022292abe682683da37c77299b1993
   echo '::group::eight exact rich/history cases and decoder negative control (network denied)'
-  offline /usr/bin/time -l xcrun swift test --disable-sandbox --package-path "$core" \
+  offline /usr/bin/time -l xcrun swift test --disable-sandbox "${swiftpm_paths[@]}" --package-path "$core" \
     --scratch-path "$PWD/core-build" --skip-update --jobs 2 --filter LinkedDiscussionRichHistoryTests
   echo '::endgroup::'
   rm "$fixture"; trap - EXIT
