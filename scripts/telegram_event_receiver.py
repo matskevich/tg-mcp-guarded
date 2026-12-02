@@ -87,7 +87,12 @@ def event_payload(message, chat_id, kind="new_message"):
     }
 
 
-async def reconcile(client, spool, peers, safe_call):
+def accepts_message(message, account_id, include_owner_outgoing=False):
+    """Outgoing observation is opt-in and limited to the authenticated account."""
+    return not message.out or (include_owner_outgoing and message.sender_id == account_id)
+
+
+async def reconcile(client, spool, peers, safe_call, include_owner_outgoing=False):
     for peer in sorted(peers):
         cursor = spool.checkpoint(peer)
         if cursor is None:
@@ -114,7 +119,7 @@ async def reconcile(client, spool, peers, safe_call):
                 break
             cursor = rows[-1].id
         for message in sorted(found, key=lambda item: item.id):
-            if not message.out:
+            if accepts_message(message, spool.account_id, include_owner_outgoing):
                 spool.append(event_payload(message, peer))
         if found:
             spool.advance_checkpoint(peer, max(message.id for message in found))
@@ -153,8 +158,9 @@ async def run(args):
     with (args.state_dir / "receiver.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         allow_subscriptions = getattr(args, "allow_subscriptions", False)
+        include_owner_outgoing = getattr(args, "include_owner_outgoing", False)
         spool = EventSpool(args.state_dir / "events.sqlite3", args.account_id, peers,
-                           restore_peers=allow_subscriptions)
+                           restore_peers=allow_subscriptions, include_owner_outgoing=include_owner_outgoing)
         client = get_client_for_session(str(session))
         queue = asyncio.Queue(maxsize=5000)
         fatal = asyncio.Event()
@@ -168,16 +174,17 @@ async def run(args):
                 latest = await safe_call(client.get_messages, peer, limit=1, operation_type="api")
                 spool.add_peer(peer, latest[0].id if latest else 0)
                 try:
-                    await reconcile(client, spool, {peer}, safe_call)
+                    await reconcile(client, spool, {peer}, safe_call, include_owner_outgoing)
                 except Exception:
                     fatal.set()
                     raise
 
         socket = EventSocket(spool, lambda: transport_connected(client),
-                             subscribe if allow_subscriptions else None)
+                             subscribe if allow_subscriptions else None,
+                             outgoing_sender_id=args.account_id if include_owner_outgoing else None)
 
         async def receive(event):
-            if event.chat_id in peers and not event.message.out:
+            if event.chat_id in peers and accepts_message(event.message, args.account_id, include_owner_outgoing):
                 kind = (
                     "edited_message"
                     if isinstance(event, events.MessageEdited.Event)
@@ -188,8 +195,9 @@ async def run(args):
                 except asyncio.QueueFull:
                     fatal.set()
 
-        client.add_event_handler(receive, events.NewMessage(incoming=True))
-        client.add_event_handler(receive, events.MessageEdited(incoming=True))
+        event_filter = {} if include_owner_outgoing else {"incoming": True}
+        client.add_event_handler(receive, events.NewMessage(**event_filter))
+        client.add_event_handler(receive, events.MessageEdited(**event_filter))
         server = None
         try:
             await client.connect()
@@ -203,7 +211,7 @@ async def run(args):
             # A new authorization has no cached access hashes. Populate a bounded
             # recent-dialog cache; only explicitly selected peers enter the spool.
             await safe_call(client.get_dialogs, limit=200, operation_type="api")
-            await reconcile(client, spool, peers, safe_call)
+            await reconcile(client, spool, peers, safe_call, include_owner_outgoing)
             await safe_call(client.catch_up, operation_type="api")
             socket.ready = True
             server = await socket.start(args.state_dir / "events.sock")
@@ -251,6 +259,7 @@ def main():
     parser.add_argument("--peer", required=True, action="append", type=int)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--allow-subscriptions", action="store_true")
+    parser.add_argument("--include-owner-outgoing", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     try:

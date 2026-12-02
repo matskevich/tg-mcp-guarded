@@ -43,11 +43,14 @@ async def read_event_socket(
 
 
 class EventSocket:
-    def __init__(self, spool, transport_connected=None, subscribe=None):
+    def __init__(self, spool, transport_connected=None, subscribe=None, *, outgoing_sender_id=None):
         self.spool = spool
         self.changed = asyncio.Condition()
         self.transport_connected = transport_connected
         self.subscribe = subscribe
+        if outgoing_sender_id is not None and outgoing_sender_id != spool.account_id:
+            raise ValueError("outgoing account mismatch")
+        self.outgoing_sender_id = outgoing_sender_id
         self.ready = False
         self.waiters = 0
 
@@ -124,6 +127,8 @@ class EventSocket:
                     result["account_id"] = self.spool.account_id
                     result["peer_ids"] = sorted(self.spool.peers)
                     result["dynamic_peers"] = self.subscribe is not None
+                    if self.outgoing_sender_id is not None:
+                        result["outgoing_sender_id"] = self.outgoing_sender_id
             finally:
                 self.waiters -= 1
         except (ValueError, TypeError, asyncio.TimeoutError, asyncio.LimitOverrunError):
