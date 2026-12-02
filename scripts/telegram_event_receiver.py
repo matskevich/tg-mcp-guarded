@@ -160,7 +160,7 @@ async def run(args):
         allow_subscriptions = getattr(args, "allow_subscriptions", False)
         include_owner_outgoing = getattr(args, "include_owner_outgoing", False)
         spool = EventSpool(args.state_dir / "events.sqlite3", args.account_id, peers,
-                           restore_peers=allow_subscriptions)
+                           restore_peers=allow_subscriptions, include_owner_outgoing=include_owner_outgoing)
         client = get_client_for_session(str(session))
         queue = asyncio.Queue(maxsize=5000)
         fatal = asyncio.Event()

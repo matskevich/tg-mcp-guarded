@@ -30,7 +30,7 @@ def test_outgoing_requires_opt_in_and_the_authenticated_sender(out, sender, opt_
 
 @pytest.mark.asyncio
 async def test_reconcile_owner_outgoing_preserves_stream_and_deduplication(tmp_path):
-    spool = EventSpool(tmp_path / "spool.sqlite", 1, {10})
+    spool = EventSpool(tmp_path / "spool.sqlite", 1, {10}, include_owner_outgoing=True)
     spool.seed(10, 1)
     stream = spool.stream_id
     messages = [SimpleNamespace(id=mid, out=True, sender_id=sender,
