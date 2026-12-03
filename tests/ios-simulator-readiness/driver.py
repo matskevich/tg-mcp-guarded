@@ -19,6 +19,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -634,7 +635,7 @@ PUBLIC_TAIL_BYTES = 4096
 PUBLIC_LOG_LIMIT = 512 * 1024 ** 2
 
 
-def public_log_diagnostic(stream):
+def public_log_diagnostic(stream, *, deadline=None):
     """Read only the already opened child-output descriptor, never a caller path."""
     try:
         before = os.fstat(stream.fileno())
@@ -644,14 +645,16 @@ def public_log_diagnostic(stream):
         stream.seek(0)
         sha, count, tail = hashlib.sha256(), 0, b''
         while chunk := stream.read(65536):
+            if deadline is not None and time.monotonic() >= deadline:
+                return {'status': 'unavailable', 'reason': 'output_read_deadline'}
             count += len(chunk)
             if count > PUBLIC_LOG_LIMIT:
                 return {'status': 'unavailable', 'reason': 'output_size_changed'}
             sha.update(chunk)
             tail = (tail + chunk)[-PUBLIC_TAIL_BYTES:]
         after = os.fstat(stream.fileno())
-        if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+        if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_uid, before.st_mode)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_uid, after.st_mode)
                 or count != before.st_size):
             return {'status': 'unavailable', 'reason': 'output_changed'}
         text = tail.decode('utf-8', errors='replace')
@@ -688,11 +691,181 @@ def export_public_failure(workspace, name, receipt, outputs):
     print('PUBLIC_ACQUISITION_FAILURE ' + payload.rstrip('\n'), flush=True)
 
 
-def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, network_policy=DENY, cache_limit=None, disk_root=None, disk_limit=None, file_limit=None, public_acquisition_diagnostics=False):
+def owned_directory_identity(path):
+    value = Path(path).lstat()
+    if not stat.S_ISDIR(value.st_mode) or value.st_uid != os.getuid():
+        raise ValueError('synthetic_directory_identity')
+    return value.st_dev, value.st_ino, value.st_uid
+
+
+def synthetic_log_diagnostic(stream, deadline):
+    value = public_log_diagnostic(stream, deadline=deadline)
+    if value['status'] != 'available':
+        return value
+    lines = []
+    for line in value['sanitized_tail'].splitlines():
+        # Don't reflect a compiler's echoed command line or environment dump.
+        if (re.search(r'\b[A-Z][A-Z_0-9]*\s*=', line)
+                or re.match(r'^\s*(?:Command |/\S+\s|(?:clang\S*|swift\S*|bazel|env|xcrun)\s)', line)):
+            lines.append('[command-or-environment-line-suppressed]')
+        else:
+            lines.append(re.sub(r'(?<![:\w])/(?:[^\s<>"\x27]+)', '[local-path]', line))
+    value['sanitized_tail'] = '\n'.join(lines) + ('\n' if value['sanitized_tail'].endswith('\n') else '')
+    return value
+
+
+class SyntheticDiagnosticScope:
+    """Not a general log-reader API: only execute's exact disposable XCTest graph.
+
+    Enrollment is checked before launch AND before/after descriptor reads. It is
+    independent of public-acquisition authority. No arbitrary target/path input.
+    """
+    def __init__(self, source, workspace, phase):
+        if phase not in ('ipc', 'primitive'):
+            raise ValueError('unenrolled_synthetic_phase')
+        self.source, self.workspace, self.phase = Path(source), Path(workspace), phase
+        self.roots = [owned_directory_identity(p) for p in (self.source, self.workspace)]
+        self.manifest_sha = digest(self.workspace / 'manifest.json')
+        self.harness_sha = digest(HERE / 'driver.py')
+        self.previous_xml = xml_identity(xctest_path(self.source, phase))
+        self.verify()
+
+    def verify(self):
+        if ([owned_directory_identity(p) for p in (self.source, self.workspace)] != self.roots
+                or digest(self.workspace / 'manifest.json') != self.manifest_sha
+                or digest(HERE / 'driver.py') != self.harness_sha):
+            raise ValueError('synthetic_source_identity_changed')
+        manifest = json.loads((self.workspace / 'manifest.json').read_text())
+        if (manifest.get('credentials_enrolled') is not False or manifest.get('profile_created') is not False
+                or manifest.get('source_revision') != UPSTREAM
+                or manifest.get('source') != str(self.source) or manifest.get('workspace') != str(self.workspace)):
+            raise ValueError('synthetic_no_account_binding_required')
+        expected = ''.join(f'{key} = {value!r}\n' for key, value in configuration(manifest['report']['bazel']).items())
+        if (self.workspace / 'configuration/variables.bzl').read_text() != expected:
+            raise ValueError('synthetic_configuration_changed')
+        for path, sha in [
+            ('submodules/InstantPageUI/BUILD', manifest['installed_build_sha256']),
+            ('submodules/InstantPageUI/Issue89Readiness/IPCProbe.swift', digest(HERE / 'IPCProbe.swift')),
+            ('submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift', FIXTURE_SHA),
+            ('submodules/TelegramCore/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift', CORE_FIXTURE_SHA),
+        ]:
+            if digest(self.source / path) != sha:
+                raise ValueError('synthetic_fixture_changed')
+        conserve_source(manifest)
+        lean_override(manifest)
+        return manifest
+
+    def validate_launch(self, argv, source, workspace, phase, network_policy, file_limit):
+        manifest = self.verify()
+        if (source != self.source or workspace != self.workspace or phase != self.phase
+                or argv != bazel_command(manifest, phase) or network_policy != DENY
+                or file_limit != PUBLIC_LOG_LIMIT):
+            raise ValueError('synthetic_launch_not_enrolled')
+
+
+def synthetic_xml_diagnostic(scope):
+    """Fixed target only, no XML text/attributes/paths exported. Never acceptance.
+
+    Bazel's testlogs alias is legitimate only when its resolved target stays
+    under this owned workspace's bazel-user. Open resolved components with
+    nofollow directory FDs; no arbitrary caller path or owner file fallback.
+    """
+    target = 'Issue89IPCProbe' if scope.phase == 'ipc' else 'Issue89CharacterizationTests'
+    result = {'target': target, 'accepted': False}
+    try:
+        root = scope.workspace.resolve(strict=True)
+        path = xctest_path(scope.source, scope.phase).resolve(strict=True)
+        relative = path.relative_to(root)
+        if (len(relative.parts) > 64 or relative.parts[0] != 'bazel-user'
+                or relative.parts[-4:] != ('submodules', 'InstantPageUI', target, 'test.xml')):
+            raise ValueError('xml_outside_owned_bazel_root')
+        with contextlib.ExitStack() as stack:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            if (os.fstat(fd).st_dev, os.fstat(fd).st_ino, os.fstat(fd).st_uid) != scope.roots[1]:
+                raise ValueError('xml_root_changed')
+            for part in relative.parts[:-1]:
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                stack.callback(os.close, fd)
+                if os.fstat(fd).st_uid != os.getuid():
+                    raise ValueError('xml_foreign_directory')
+            fd = os.open(relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            stack.callback(os.close, fd)
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or not 0 < before.st_size <= 1024 ** 2):
+                raise ValueError('xml_identity_or_size')
+            data = os.read(fd, 1024 ** 2 + 1)
+            after = os.fstat(fd)
+            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                    or len(data) != before.st_size):
+                raise ValueError('xml_changed')
+            if xctest_path(scope.source, scope.phase).resolve(strict=True) != path:
+                raise ValueError('xml_alias_changed')
+        result.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        data.decode('utf-8', errors='strict')
+        if b'\x00' in data or b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper():
+            raise ValueError('xml_declaration_forbidden')
+        tree = ET.fromstring(data)
+        cases = list(tree.iter('testcase'))
+        if len(cases) > 1000:
+            raise ValueError('xml_cardinality')
+        result.update(status='parsed_diagnostic_only', cases=len(cases),
+                      failures=sum(1 for c in cases if c.find('failure') is not None),
+                      errors=sum(1 for c in cases if c.find('error') is not None),
+                      skipped=sum(1 for c in cases if c.find('skipped') is not None),
+                      fresh=xml_identity(xctest_path(scope.source, scope.phase)) != scope.previous_xml)
+        expected = (['testRealSimulatorXCTestExecutes'] if scope.phase == 'ipc' else re.findall(
+            r'func (test\w+)\(', (HERE / 'LinkedDiscussionRichParagraphLayoutTests.swift').read_text()))
+        result['expected_methods_present'] = all(any(name in c.get('name', '') for c in cases) for name in expected)
+    except FileNotFoundError:
+        result.update(status='unavailable', reason='xml_missing')
+    except (OSError, ValueError, RuntimeError, ET.ParseError):
+        result.update(status='unavailable', reason='xml_unreadable_or_invalid')
+    return result
+
+
+def export_synthetic_failure(scope, receipt, outputs, xml):
+    value = {'version': 1, 'scope': 'enrolled_offline_no_account_xctest_only',
+             'phase': scope.phase, 'manifest_sha256': scope.manifest_sha,
+             'harness_sha256': scope.harness_sha, 'exit': receipt['exit'],
+             'stop_reason': receipt['stop_reason'], 'outputs': outputs, 'xml': xml,
+             'acceptance': False}
+    payload = json.dumps(value, ensure_ascii=True, sort_keys=True) + '\n'
+    # No exception/body/path reflected if persistence is unavailable.
+    try:
+        path = scope.workspace / (scope.phase + '.synthetic-failure-' + str(time.time_ns()) + '.json')
+        root_fd = os.open(scope.workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(root_fd)
+            if (st.st_dev, st.st_ino, st.st_uid) != scope.roots[1]:
+                raise ValueError('diagnostic_root_changed')
+            fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=root_fd)
+            with os.fdopen(fd, 'w') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or os.fstat(stream.fileno()).st_uid != os.getuid():
+                    raise ValueError('diagnostic_output_identity')
+                stream.write(payload); stream.flush(); os.fsync(stream.fileno())
+            os.fsync(root_fd)
+        finally:
+            os.close(root_fd)
+        receipt['synthetic_failure_diagnostic'] = {'status': 'persisted', 'file': path.name,
+                                                 'sha256': hashlib.sha256(payload.encode()).hexdigest()}
+    except (OSError, ValueError):
+        receipt['synthetic_failure_diagnostic'] = {'status': 'persistence_unavailable'}
+    print('SYNTHETIC_XCTEST_FAILURE ' + payload.rstrip('\n'), flush=True)
+
+
+def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, network_policy=DENY, cache_limit=None, disk_root=None, disk_limit=None, file_limit=None, public_acquisition_diagnostics=False, synthetic_diagnostics=None):
     if public_acquisition_diagnostics and (not re.fullmatch(
             r"source-[0-2]|public-submodules-[1-9][0-9]*|public-closure|public-lean", name)
             or file_limit is None or not 0 < file_limit <= PUBLIC_LOG_LIMIT):
         raise ValueError("unreviewed_public_diagnostic_scope")
+    if synthetic_diagnostics is not None:
+        if type(synthetic_diagnostics) is not SyntheticDiagnosticScope or public_acquisition_diagnostics:
+            raise ValueError('unreviewed_synthetic_diagnostic_scope')
+        synthetic_diagnostics.validate_launch(argv, source, workspace, name, network_policy, file_limit)
+    synthetic_xml, synthetic_unavailable = None, False
     outputs = None
     known, peak, reason = set(), 0, None
     observation_failure, observation_stage = None, 'ps_capture'
@@ -717,7 +890,10 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
             str(file_limit), *launch]
 
     disk_context = ScopedDiskSampler(disk_root or workspace) if disk_limit is not None else contextlib.nullcontext(None)
-    with disk_context as disk_sampler, (workspace / (name + '.stdout')).open('w+b') as stdout, (workspace / (name + '.stderr')).open('w+b') as stderr:
+    # Synthetic diagnostics use anonymous owned FDs, never preexisting paths.
+    output = (lambda suffix: tempfile.TemporaryFile(mode='w+b', dir=workspace)
+              if synthetic_diagnostics is not None else (workspace / (name + suffix)).open('w+b'))
+    with disk_context as disk_sampler, output('.stdout') as stdout, output('.stderr') as stderr:
         child = subprocess.Popen(launch, cwd=source, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             while child.poll() is None:
@@ -768,6 +944,23 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
         if public_acquisition_diagnostics and (code != 0 or reason):
             outputs = {'stdout': public_log_diagnostic(stdout),
                        'stderr': public_log_diagnostic(stderr)}
+        if synthetic_diagnostics is not None:
+            try:
+                if not persistence_safe:
+                    raise ValueError('root_binding_unavailable')
+                synthetic_diagnostics.verify()
+                deadline = min(began + seconds, time.monotonic() + 10)
+                outputs = {'stdout': synthetic_log_diagnostic(stdout, deadline),
+                           'stderr': synthetic_log_diagnostic(stderr, deadline)}
+                synthetic_xml = synthetic_xml_diagnostic(synthetic_diagnostics)
+                synthetic_diagnostics.verify()
+                if (code == 0 and not reason and synthetic_xml.get('status') == 'parsed_diagnostic_only'
+                        and synthetic_xml.get('fresh') is True and synthetic_xml['cases'] > 0
+                        and synthetic_xml.get('expected_methods_present') is True
+                        and not any(synthetic_xml[key] for key in ('failures', 'errors', 'skipped'))):
+                    outputs = None
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                outputs, synthetic_xml, synthetic_unavailable = None, None, True
     receipt = {'exit': code, 'stop_reason': reason, 'family_and_helper_rss_peak_bytes': peak,
                'seconds': time.monotonic() - began, 'sampling_is_not_kernel_oom_protection': True,
                'per_file_kernel_limit_bytes': file_limit, 'scoped_disk_limit_bytes': disk_limit,
@@ -776,8 +969,14 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
         receipt['disk_observation'] = disk_observation
     if observation_failure is not None:
         receipt['resource_observation'] = observation_failure
+    if synthetic_unavailable:
+        receipt['synthetic_failure_diagnostic'] = {'status': 'unavailable', 'reason': 'enrollment_or_source_identity'}
     if persistence_safe:
-        if outputs is not None: export_public_failure(workspace, name, receipt, outputs)
+        if outputs is not None:
+            if synthetic_diagnostics is not None:
+                export_synthetic_failure(synthetic_diagnostics, receipt, outputs, synthetic_xml)
+            else:
+                export_public_failure(workspace, name, receipt, outputs)
         (workspace / (name + '.receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')
     else:
         receipt['persistence'] = 'unavailable_root_binding'
@@ -913,7 +1112,9 @@ print('independent_loopback_and_egress_denied')
         raise ValueError('total_one_hour_budget_exhausted_no_retry')
     previous_xml = xml_identity(xctest_path(source, phase))
     result = bounded_run(bazel_command(manifest, phase), source, workspace, phase, budget, remaining,
-                         disk_root=workspace.parent, disk_limit=8 * 1024 ** 3, file_limit=512 * 1024 ** 2)
+                         disk_root=workspace.parent, disk_limit=8 * 1024 ** 3, file_limit=512 * 1024 ** 2,
+                         synthetic_diagnostics=(SyntheticDiagnosticScope(source, workspace, phase)
+                                                if phase in ('ipc', 'primitive') else None))
     lean_override(manifest)
     actual_tests = xctest_results(source, phase)
     if xctest_path(source, phase) is not None and xml_identity(xctest_path(source, phase)) == previous_xml:

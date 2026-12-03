@@ -414,3 +414,43 @@ not evidence of historical205/203 cause, Apple/APFS acceptance or an authorizati
 to retry any job. all original memory/cache/statvfs/kernel-file/network/Lean/phase
 XML/sourceconservation/rollback/deadline limits remain. no source push, job, real
 archive/toolchain acquisition or runtime installation belongs to source207.
+
+### enrolled synthetic XCTest failure diagnostics (source210)
+
+IPC/primitive only, separately from public-acquisition diagnostics. `execute`
+constructs an exact manifest/source/fixture/config/driver-bound scope after the
+existing runtime, conservation and network-denial guards. Exact Bazel command,
+`DENY` sandbox and physical 512 MiB wrapper must match. No caller path, target,
+log-reader CLI, analysis/fullsync permit or account/provider authorization is added.
+Both output streams use anonymous owned regular FDs. Before and after reading,
+the scope rechecks root identities, manifest/driver hashes, fixture/config bytes,
+whole original source conservation and verified Lean binding. Changed/unavailable
+identity suppresses content; it never becomes a zero/stale observation or success.
+
+On child failure/stop or missing/invalid/stale XML, the same existing FD reader
+hashes the complete bounded stream and keeps at most 4 KiB per tail, with a shared
+10 s read-acceptance deadline also bounded by remaining phase time. UID/type/size,
+ctime/mtime/size/inode stability are checked; changed/oversize/unreadable/deadline
+outputs are explicitly unavailable. Credential-shaped strings, local paths and
+command/environment-shaped lines are suppressed. This is a fixed synthetic,
+no-account source contract, **not** a general secret classifier or permission to
+export another process/phase's logs. Original HOME and clean child environment
+remain unchanged. The deadline is checked between file reads, not syscall
+preemption or additional job budget.
+
+Only the fixed XCTest target's `test.xml` may be inspected. Bazel's alias must
+resolve within this owned workspace's `bazel-user`; nofollow directory/file FDs,
+UID/type, 64-component depth and 1 MiB bounds apply. XML diagnostic output is only
+hash/bytes/freshness, fixed target, method-presence boolean and bounded counts;
+no XML text/attributes/test names or arbitrary artifacts. Missing/corrupt,
+non-UTF8/entity XML, foreign/changed/unreadable files remain unknown. Diagnostic
+counts are never selected-test acceptance; existing fresh exact method/XML,
+postconservation and accepted-phase checks remain authoritative.
+
+A single escaped `SYNTHETIC_XCTEST_FAILURE` JSON line is printed before the
+existing failure is raised, and an exclusive owned mode-0600 receipt is fsynced
+under a new per-failure filename. No artifact-upload workflow change. Root-binding
+failure prevents persistence; unavailable diagnostics do not relax phase failure.
+Public acquisition keeps its own explicit permit. All resource, graph, network,
+source conservation and code-only rollback controls remain unchanged. No Apple
+execution or historical UI208 IPC3 cause is established by these source fixtures.
