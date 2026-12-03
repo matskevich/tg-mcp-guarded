@@ -150,6 +150,7 @@ def test_creation_during_enumeration_is_observed_not_forced_stable_membership(tm
             parent = next((root / n for n in ('a','b') if (root / n).stat().st_ino == os.fstat(fd).st_ino), None)
             if parent:
                 fired.append(True); (parent / 'late-created').write_bytes(b'z' * 32768)
+                os.utime(parent, ns=(1, 1))
         return native(name, *args, **kwargs)
     monkeypatch.setattr(driver.os, 'stat', create)
     monkeypatch.setattr(driver.os, 'supports_dir_fd', driver.os.supports_dir_fd | {create})

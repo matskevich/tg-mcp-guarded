@@ -18,6 +18,7 @@ def test_known_creation_after_enumeration_completes_not_stable_membership(tmp_pa
         def __exit__(self, *args):
             count.append(1)
             (root / ('created' + str(len(count)))).write_bytes(b'y' * 4096)
+            os.utime(root, ns=(len(count), len(count)))
     monkeypatch.setattr(driver.os, 'scandir', Creating)
     monkeypatch.setattr(driver.os, 'supports_fd', driver.os.supports_fd | {Creating})
     with driver.ScopedDiskSampler(root) as sampler:
@@ -59,6 +60,7 @@ def test_live_child_metadata_change_is_known_not_inode_generation(tmp_path, monk
         value = native(self, fd, depth)
         if depth == 1 and not fired:
             fired.append(True); (child / 'late-created').write_bytes(b'y' * 4096)
+            os.utime(child, ns=(1, 1))
         return value
     monkeypatch.setattr(driver.ScopedDiskSampler, 'walk', after)
     with driver.ScopedDiskSampler(root) as sampler: value = sampler.sample()
