@@ -273,3 +273,48 @@ Existing60min job/900s acquisition,512MiB per-file kernel guard, sampled family/
 disk/cache bounds, public failure diagnostics, outer deny-all/nofetch analysis and
 fresh-XCTest accepted-phase guards remain. No push/job/download is authorized by
 this source candidate; another independent review is required before measurement.
+
+
+## pinned Lean stream quarantine candidate (source199)
+
+this source candidate leaves the physical `RLIMIT_FSIZE` 512 MiB guard unchanged.
+the exact incoming archive is independently bounded to **562038070 bytes** and
+SHA256 `65f22a4f047738ec742667b3247e836a86ebf06eabc12655c3dee00637e37866`.
+no compressed archive is materialized or split/reassembled. an installed `zstd`
+decoder pipes the same whole artifact into a private `.pending` tree. every file
+retains both an explicit 512 MiB member bound and the inherited kernel guard.
+the original 900-second acquisition, 8 GiB sampled scoped disk, 3 GiB sampled
+cache, 2 GiB free-volume reserve and sampled family-memory bounds remain intact.
+this is not a new aggregate kernel quota or a wire/resource-fit guarantee.
+
+all members are retained for accepted archives; absolute/escaping paths,
+case/Unicode aliases including implicit parents, links, special/sparse files,
+privileged modes and conflicting repository metadata fail closed. links are
+**rejected**, not followed or omitted. actual archive member/type inventory and
+extraction footprint are unknown; a required link or oversized member would be
+a genuine incompatibility, not permission to discard or substitute it. PAX
+metadata bodies are bounded to 1 MiB before allocation. unexpected decoded
+trailing data is rejected; whole-input size/hash also binds concatenated frames.
+
+no extracted executable is run during verification. only complete stream EOF,
+exact whole SHA/byte count, successful decoder exit and complete tree manifest
+permit atomic directory publication. the unchanged pinned
+`build-system/lean/lean_toolchain.BUILD` and an empty local workspace marker are
+added after verification. failures retain unpublished quarantine for diagnosis;
+existing destination/quarantine requires reconciliation, never automatic retry
+or cleanup. synthetic publication failure tests preserve that unknown boundary.
+
+new acquisition manifests require the pinned helper and certified tree; missing
+binding cannot fall back to HTTP acquisition. the exact local repository override
+`+http_archive+lean_toolchain` is supplied to fetch and all four deny-all/nofetch
+phases. full file/mode/tree/certificate verification occurs before each phase
+and after execution before phase acceptance. historical manifests without this
+new opt-in remain historical; they do not prove this candidate was loaded.
+rollback is code-only before any acquisition; no runtime installation is included.
+
+scaled synthetic tests use the already installed local `zstd`, no real archive,
+compiler, provider or network. the local Bazel binary is absent, so actual Bazel
+repository/label resolution is **unproved** despite pinned option/source review
+and argv coverage. real archive verification, complete-tree fit, actual Apple
+consumer/analysis/IPC/primitive, fullsync 26.5, full bubble and intended iOS remain
+unaccepted. independent review precedes any real acquisition/job/push.

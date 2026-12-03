@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -244,15 +245,43 @@ ios_unit_test(
                 'fixture_sha256': FIXTURE_SHA, 'core_fixture_sha256': CORE_FIXTURE_SHA,
                 'ipc_probe_sha256': digest(HERE / 'IPCProbe.swift'), 'runtime': selected, 'report': report,
                 'credentials_enrolled': False, 'profile_created': False,
+                'lean_stream_required': report.get('lean_stream_required', False),
                 'configuration_sha256': digest(repo / 'variables.bzl'), 'execution_accepted': False}
+    if manifest['lean_stream_required']:
+        manifest['lean_helper_sha256'] = digest(HERE / 'lean_stream.py')
     (workspace / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     return manifest
+
+
+def lean_override(manifest):
+    required = manifest.get('lean_stream_required', False)
+    if type(required) is not bool:
+        raise ValueError('lean_required_flag_invalid')
+    if required != manifest['report'].get('lean_stream_required', False):
+        raise ValueError('lean_required_flag_changed')
+    if not required:
+        if 'lean_toolchain' in manifest: raise ValueError('unenrolled_lean_binding')
+        return []
+    if manifest.get('lean_helper_sha256') != digest(HERE / 'lean_stream.py'):
+        raise ValueError('lean_helper_source_changed')
+    binding = manifest.get('lean_toolchain')
+    if (type(binding) is not dict or type(manifest.get('workspace')) is not str
+            or binding.get('path') != str((Path(manifest['workspace']) / 'verified-lean').resolve())):
+        raise ValueError('lean_binding_outside_workspace')
+    return lean_helper().verify_binding(binding)
+
+
+def lean_helper():
+    spec = importlib.util.spec_from_file_location('verified_lean_harness', HERE / 'lean_stream.py')
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
 
 
 def bazel_command(manifest, phase):
     workspace = Path(manifest['workspace'])
     start = [manifest['report']['bazel'], '--nosystem_rc', '--nohome_rc', '--batch', '--output_user_root=' + str(workspace / 'bazel-user')]
-    common = ['--override_module=build_configuration=' + str(workspace / 'configuration'),
+    common = lean_override(manifest) + ['--override_module=build_configuration=' + str(workspace / 'configuration'),
               '--repository_cache=' + str(workspace / 'repository-cache'), '--nofetch', '--lockfile_mode=error',
               '--jobs=2', '--local_test_jobs=2', '--features=swift.use_global_module_cache',
               '-c', 'dbg', '--ios_multi_cpus=sim_arm64', '--watchos_cpus=arm64_32',
@@ -375,7 +404,7 @@ def export_public_failure(workspace, name, receipt, outputs):
 
 def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, network_policy=DENY, cache_limit=None, disk_root=None, disk_limit=None, file_limit=None, public_acquisition_diagnostics=False):
     if public_acquisition_diagnostics and (not re.fullmatch(
-            r"source-[0-2]|public-submodules-[1-9][0-9]*|public-closure", name)
+            r"source-[0-2]|public-submodules-[1-9][0-9]*|public-closure|public-lean", name)
             or file_limit is None or not 0 < file_limit <= PUBLIC_LOG_LIMIT):
         raise ValueError("unreviewed_public_diagnostic_scope")
     outputs = None
@@ -524,6 +553,7 @@ def execute(workspace, phase):
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     manifest = json.loads(manifest_bytes)
     source = Path(manifest['source'])
+    lean_override(manifest)  # Mandatory verified binding before any new phase process.
     conservation = conserve_source(manifest)
     if digest(source / 'submodules/InstantPageUI/BUILD') != manifest['installed_build_sha256']:
         raise ValueError('prepared_source_drift')
@@ -564,6 +594,7 @@ print('independent_loopback_and_egress_denied')
     previous_xml = xml_identity(xctest_path(source, phase))
     result = bounded_run(bazel_command(manifest, phase), source, workspace, phase, budget, remaining,
                          disk_root=workspace.parent, disk_limit=8 * 1024 ** 3, file_limit=512 * 1024 ** 2)
+    lean_override(manifest)
     actual_tests = xctest_results(source, phase)
     if xctest_path(source, phase) is not None and xml_identity(xctest_path(source, phase)) == previous_xml:
         raise ValueError('actual_xctest_xml_not_refreshed')

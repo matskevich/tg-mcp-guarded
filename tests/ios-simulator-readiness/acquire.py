@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -301,19 +302,32 @@ def run(root, version):
         version = versions[0]
     selected = driver.select_runtime(observed, version)
     (root / 'actual-inspect.json').write_text(json.dumps(observed, indent=2) + '\n')
+    observed['lean_stream_required'] = True
     work = root / 'sim'
     manifest = driver.prepare(source, work, observed, version)
     (work / 'execution-start.json').write_text(json.dumps({'at': began}) + '\n')
+    remaining = 900 - (time.time() - began)
+    if remaining <= 0: raise ValueError('public_acquisition_deadline')
+    driver.bounded_run([sys.executable, str(driver.HERE / 'lean_stream.py'), '--source', str(source),
+        '--workspace', str(work), '--scoped-root', str(root), '--deadline', str(began + 900)],
+        source, work, 'public-lean', memory, remaining, network_policy=FETCH_POLICY,
+        disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2,
+        public_acquisition_diagnostics=True)
+    manifest['lean_toolchain'] = json.loads((work / 'lean-binding.json').read_text())
+    driver.lean_override(manifest)
+    (work / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     policy = work / 'public-downloader.conf'
     policy.write_text(downloader_policy())
     fetch = [str(bazel), '--nosystem_rc', '--nohome_rc', '--batch',
         '--output_user_root=' + str(work / 'bazel-user'), 'fetch', '--lockfile_mode=error',
         '--override_module=build_configuration=' + str(work / 'configuration'),
+        *driver.lean_override(manifest),
         '--repository_cache=' + str(work / 'repository-cache'), '--downloader_config=' + str(policy),
         '--', driver.PRIMITIVE, '//submodules/InstantPageUI:Issue89IPCProbe']
     driver.conserve_source(manifest)
     driver.bounded_run(fetch, source, work, 'public-closure', memory,
         max(1, 900 - (time.time() - began)), network_policy=FETCH_POLICY, cache_limit=3 * GIB, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2, public_acquisition_diagnostics=True)
+    driver.lean_override(manifest)
     proof = driver.conserve_source(manifest)
     cache = work / 'repository-cache'
     files = [p for p in cache.rglob('*') if p.is_file() and not p.is_symlink()]
