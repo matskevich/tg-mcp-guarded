@@ -111,14 +111,14 @@ def test_root_symlink_and_wrong_owner_and_unsupported_platform_stop(tmp_path,mon
     with pytest.raises(driver.ObservationUnavailable):driver.ScopedDiskSampler(root)
 
 
-def test_second_verified_churn_stops_in_shared_two_pass_bound(tmp_path,monkeypatch):
-    root=tree(tmp_path);native=driver.ScopedDiskSampler.walk;calls=[]
+def test_second_verified_churn_stops_in_same_directory_visit_bound(tmp_path,monkeypatch):
+    root=tree(tmp_path);native=driver.ScopedDiskSampler.walk_once;calls=[]
     def churn(self,fd,depth):
         if depth==0:
             (root/'ephemeral').write_bytes(b'x');(root/'ephemeral').unlink();calls.append(1)
             raise driver._DiskChurn('verified_absence')
         return native(self,fd,depth)
-    monkeypatch.setattr(driver.ScopedDiskSampler,'walk',churn)
+    monkeypatch.setattr(driver.ScopedDiskSampler,'walk_once',churn)
     with driver.ScopedDiskSampler(root) as s:
         with pytest.raises(driver.ObservationUnavailable) as caught:s.sample()
         assert s.last is None

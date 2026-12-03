@@ -361,7 +361,10 @@ contract; a new Apple measurement requires separate independent review. IPC/XML,
 primitive, fullsync26.5, full bubble and intended iOS outcome remain open.
 
 
-## fresh sampled-disk candidate (source207)
+## fresh sampled-disk candidate (source207, historical v1)
+
+source217 below supersedes the whole-pass retry mechanism; this section retains
+the prior v1 evidence and its non-atomic sampled-stop scope.
 
 actual205 established fixed `du` exit1/missing-entry, not the specific vanished
 path, root-vs-descendant or historical race cause. this candidate changes the
@@ -454,3 +457,63 @@ failure prevents persistence; unavailable diagnostics do not relax phase failure
 Public acquisition keeps its own explicit permit. All resource, graph, network,
 source conservation and code-only rollback controls remain unchanged. No Apple
 execution or historical UI208 IPC3 cause is established by these source fixtures.
+
+## local inventory sampled-window candidate (source217)
+
+Source only; no new run, publication or Darwin-fit claim. UI214 stopped honestly
+at `disk_walk/volatility_bound`: two independently verified absences exhausted
+v1's two **whole-tree** visits. Their directories/causal pattern were not exported;
+the new controlled cases do not prove that UI214 would pass this candidate.
+
+V2 constructs a separate ledger for each complete local directory visit. On
+proved absence/replacement/metadata change, that directory's entire unfinished
+ledger (including completed descendants from that attempt) is discarded. One
+fresh local rescan per directory identity is permitted **across the whole current
+sample**; stable completed sibling ledgers are retained inside that sample. No
+contribution leaves an aborted subtree, no prior sample is consulted. Re-entry
+from an ancestor retry does not renew a directory's churn-rescan allowance.
+Ancestor re-enumeration may revisit children, charging the same shared entry/time
+limits; this is not unlimited global retry or a per-directory fresh deadline.
+
+The parent FD stays pinned during each visit. Every child name is checked before
+and after processing, opened directories must match their named identity, and
+the returned child metadata must match its parent's final lookup before merge.
+A directory's complete enumeration must finish with an unchanged directory
+signature. A creation during that enumeration therefore requires a fresh local
+inventory; replacement/rename cannot commit a detached parent's contribution.
+Symlink payloads remain unvisited. Unknown ENOENT, permission/IO/ambiguity and
+unsupported/root changes still stop. No incomplete sum is accepted as zero or
+as an estimate, and continuous unmeasurable local churn still fails closed.
+
+Completed ledgers merge by `(device,inode)`. Equal hardlinks count once; different
+ctime/type identities are not guessed to be equal generations and require a
+fresh complete containing inventory or stop. Duplicate directory identities
+fail closed. Each regular/non-directory entry conservatively uses the maximum
+allocated blocks observed before/after that entry; a shrink may therefore cause
+an honest conservative false stop. Directory blocks come from the completed
+stable visit. Final unique contributions are summed/rounded only after the root
+visit completes. All work, including discarded scans, shares the original pinned
+root UID/dev/nofollow, **30 s / 1M visits / depth64** limits. Deadlines are checked
+between syscalls, not hard syscall preemption. Other resources/targets/network/
+archive/physical512MiB/8GiB/cache3GiB/memory/reserve/time guards are unchanged.
+
+**Coverage boundary:** `ledger_complete` means every contribution belongs to a
+complete stable local membership visit in this fresh bounded sample. It does
+not mean a consistent global snapshot or upper bound over every instant of the
+whole window. Creation/growth **after** a completed local visit can enter the
+NEXT fresh sample, as under the accepted sampled-stop contract. The candidate
+exports `global_instant_or_window_upper_bound: false`; a deterministic negative
+exhibits this limit. No sampled traversal can prove that stronger property
+against unrestricted concurrent writers without another synchronization/snapshot
+boundary. If acceptance requires that stronger bound, this candidate is gated;
+no policy weakening, snapshot service, writer pause or quota change is implied.
+
+Real controlled own Linux delete/rename/create cases in two independent
+subtrees: exact v1 stops on its second verified absence; v2 completes with two
+local rescans, complete ledger and installed-du parity/repeat. Two repeated
+absences in one still-unmeasurable directory stop; old/candidate comparisons and
+scaled native-loop threshold/physical-wrapper evidence live in the private
+source packet. Fixtures cover hardlinks/sparse/symlinks, parent replacement,
+creation boundaries, changed inode generations, unknown faults, root changes,
+shared limits and code-only cold rollback. These are source/controlled proofs,
+not Apple/IPC/XCTest/fullbubble/device or historical-cause acceptance.

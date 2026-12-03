@@ -505,21 +505,34 @@ class ScopedDiskSampler:
             raise ObservationUnavailable('disk_stat', first, code='ambiguous_absence') from None
         except OSError as error: raise ObservationUnavailable('disk_stat', error) from None
 
-    def account(self, value):
+    @staticmethod
+    def signature(value):
+        return (value.st_dev, value.st_ino, value.st_mode, value.st_uid,
+                value.st_size, value.st_blocks, value.st_mtime_ns, value.st_ctime_ns)
+
+    def account(self, ledger, value, *, blocks=None):
         value = self.validate(value)
         key = value.st_dev, value.st_ino
-        if key in self.ledger and self.ledger[key][1] != value.st_ctime_ns:
-            # Inode reuse vs changed hard link cannot be distinguished safely.
-            raise _DiskChurn('verified_metadata_change')
-        self.ledger[key] = value.st_blocks * 512, value.st_ctime_ns
+        record = (value.st_blocks * 512 if blocks is None else blocks,
+                  value.st_ctime_ns, stat.S_IFMT(value.st_mode))
+        self.merge(ledger, key, record)
 
-    def walk(self, fd, depth):
-        self.check_bound(depth)
+    def merge(self, ledger, key, record):
+        self.check_bound()
+        previous = ledger.get(key)
+        if previous is not None:
+            # Never mistake inode reuse/changed hardlinks for equal identities.
+            if previous[1:] != record[1:]:
+                raise _DiskChurn('verified_metadata_change')
+            if record[2] == stat.S_IFDIR:
+                raise ObservationUnavailable('disk_walk', code='unsupported_type')
+            record = max(previous[0], record[0]), record[1], record[2]
+        ledger[key] = record
+
+    def walk_once(self, fd, depth):
+        """One whole local inventory; no contribution escapes an aborted visit."""
         before = self.validate(os.fstat(fd))
-        key = before.st_dev, before.st_ino
-        if key in self.directories:
-            raise ObservationUnavailable('disk_walk', code='unsupported_type')
-        self.directories.add(key)
+        ledger = {}
         try:
             with os.scandir(fd) as entries:
                 for item in entries:
@@ -528,10 +541,10 @@ class ScopedDiskSampler:
                     if not name or name in ('.', '..') or '/' in name:
                         raise ObservationUnavailable('disk_walk', code='invalid_data')
                     first = self.entry(fd, name, item.inode())
+                    child_ledger, child_value = None, None
                     if stat.S_ISDIR(first.st_mode):
                         try: child = os.open(name, self.flags, dir_fd=fd)
                         except OSError as error:
-                            # Only independently confirmed absence/replacement may resample.
                             if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
                                 current = self.entry(fd, name, first.st_ino)
                                 if self.identity(current) != self.identity(first):
@@ -540,44 +553,83 @@ class ScopedDiskSampler:
                         try:
                             if self.identity(os.fstat(child)) != self.identity(first):
                                 raise _DiskChurn('verified_replacement')
-                            self.walk(child, depth + 1)
+                            child_ledger, child_value = self.walk(child, depth + 1)
                         finally: os.close(child)
                     last = self.entry(fd, name, first.st_ino)
-                    if self.identity(first) != self.identity(last): raise _DiskChurn('verified_replacement')
-                    if (first.st_size, first.st_blocks, first.st_mtime_ns, first.st_ctime_ns) != (
-                            last.st_size, last.st_blocks, last.st_mtime_ns, last.st_ctime_ns):
-                        self.volatile += 1
-                    if not stat.S_ISDIR(last.st_mode): self.account(last)
+                    if self.identity(first) != self.identity(last):
+                        raise _DiskChurn('verified_replacement')
+                    if self.signature(first) != self.signature(last): self.volatile += 1
+                    if child_ledger is not None:
+                        # Reconfirm the descriptor result is still this named child.
+                        if self.signature(child_value) != self.signature(last):
+                            raise _DiskChurn('verified_metadata_change')
+                        for key, record in child_ledger.items(): self.merge(ledger, key, record)
+                    else:
+                        # Conservative before/after envelope, never a partial sum.
+                        self.account(ledger, last, blocks=max(first.st_blocks, last.st_blocks) * 512)
             after = self.validate(os.fstat(fd))
-            if (before.st_mtime_ns, before.st_ctime_ns, before.st_size, before.st_blocks) != (
-                    after.st_mtime_ns, after.st_ctime_ns, after.st_size, after.st_blocks): self.volatile += 1
-            self.account(after)
+            if self.signature(before) != self.signature(after):
+                self.volatile += 1
+                raise _DiskChurn('verified_metadata_change')
+            self.account(ledger, after)
+            return ledger, after
         except OSError as error: raise ObservationUnavailable('disk_walk', error) from None
+
+    def walk(self, fd, depth):
+        self.check_bound(depth)
+        before = self.validate(os.fstat(fd))
+        key = before.st_dev, before.st_ino
+        if key in self.active_directories:
+            raise ObservationUnavailable('disk_walk', code='unsupported_type')
+        self.active_directories.add(key)
+        try:
+            # Same two-visit local bound. No restart of completed sibling trees.
+            for attempt in (1, 2):
+                self.directory_visits += 1
+                if depth == 0: self.root_passes = attempt
+                self.check_root(); self.check_bound(depth)
+                try:
+                    result = self.walk_once(fd, depth)
+                    self.check_root(); self.check_bound(depth)
+                    return result
+                except _DiskChurn as changed:
+                    self.churn[changed.kind] += 1
+                    self.check_root(); self.check_bound(depth)
+                    if attempt == 2 or key in self.retry_used:
+                        raise ObservationUnavailable('disk_walk', code='volatility_bound') from None
+                    self.retry_used.add(key)
+                    self.local_rescans += 1
+        finally:
+            self.active_directories.remove(key)
 
     def sample(self):
         began = time.monotonic(); self.end = began + 30
         self.visited, self.volatile = 0, 0
-        churn = {'verified_absence': 0, 'verified_replacement': 0, 'verified_metadata_change': 0}
+        self.directory_visits, self.local_rescans, self.root_passes = 0, 0, 0
+        self.active_directories = set()
+        self.retry_used = set()
+        self.churn = {'verified_absence': 0, 'verified_replacement': 0, 'verified_metadata_change': 0}
         try:
-            for attempt in (1, 2):
-                self.check_root(); self.check_bound()
-                self.ledger, self.directories = {}, set()  # never reuse partial/cached totals
-                try:
-                    self.walk(self.fd, 0); self.check_root(); self.check_bound()
-                except _DiskChurn as changed:
-                    churn[changed.kind] += 1; self.check_root(); self.check_bound()
-                    if attempt == 1: continue
-                    raise ObservationUnavailable('disk_walk', code='volatility_bound') from None
-                total = sum(value[0] for value in self.ledger.values())
-                self.last = {'method': 'pinned_fd_allocated_blocks_v1', 'bytes': ((total + 1023) // 1024) * 1024,
-                             'passes': attempt, 'entries_visited_total': self.visited,
-                             'unique_nodes_in_completed_pass': len(self.ledger), 'verified_churn': churn,
-                             'metadata_changes_observed': self.volatile, 'seconds': time.monotonic() - began,
-                             'root_identity_checked': True, 'not_atomic_snapshot_or_quota': True,
-                             'accounting': 'unique_dev_inode_st_blocks_x512_rounded_to_1024'}
-                return self.last
+            self.check_root(); self.check_bound()
+            ledger, _ = self.walk(self.fd, 0)
+            self.check_root(); self.check_bound()
+            total = sum(value[0] for value in ledger.values())
+            self.check_bound()
+            self.last = {'method': 'pinned_fd_local_inventory_v2', 'bytes': ((total + 1023) // 1024) * 1024,
+                         'passes': self.root_passes, 'entries_visited_total': self.visited,
+                         'unique_nodes_in_completed_pass': len(ledger), 'verified_churn': self.churn.copy(),
+                         'local_subtree_rescans': self.local_rescans, 'directory_visits': self.directory_visits,
+                         'rescan_budget': 'one_verified_churn_rescan_per_directory_identity_per_sample',
+                         'ledger_complete': True, 'membership_window': 'each_directory_complete_stable_visit',
+                         'global_instant_or_window_upper_bound': False,
+                         'entry_envelope': 'max_before_after_blocks_within_completed_local_visit',
+                         'metadata_changes_observed': self.volatile, 'seconds': time.monotonic() - began,
+                         'root_identity_checked': True, 'not_atomic_snapshot_or_quota': True,
+                         'accounting': 'unique_dev_inode_max_before_after_st_blocks_x512_rounded_to_1024'}
+            return self.last
         except ObservationUnavailable as error:
-            error.detail['disk_sampling'] = {'entries_visited_total': self.visited, 'verified_churn': churn,
+            error.detail['disk_sampling'] = {'entries_visited_total': self.visited, 'verified_churn': self.churn.copy(),
+                                             'local_subtree_rescans': self.local_rescans,
                                              'seconds': time.monotonic() - began, 'partial_total_accepted': False}
             raise
 
