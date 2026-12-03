@@ -314,7 +314,71 @@ def process_usage(root_pid, known):
     return sum(processes[pid][1] * 1024 for pid in (known | helpers) & processes.keys())
 
 
-def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, network_policy=DENY, cache_limit=None, disk_root=None, disk_limit=None, file_limit=None):
+
+PUBLIC_TAIL_BYTES = 4096
+PUBLIC_LOG_LIMIT = 512 * 1024 ** 2
+
+
+def public_log_diagnostic(stream):
+    """Read only the already opened child-output descriptor, never a caller path."""
+    try:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_size > PUBLIC_LOG_LIMIT):
+            return {'status': 'unavailable', 'reason': 'output_identity_or_size'}
+        stream.seek(0)
+        sha, count, tail = hashlib.sha256(), 0, b''
+        while chunk := stream.read(65536):
+            count += len(chunk)
+            if count > PUBLIC_LOG_LIMIT:
+                return {'status': 'unavailable', 'reason': 'output_size_changed'}
+            sha.update(chunk)
+            tail = (tail + chunk)[-PUBLIC_TAIL_BYTES:]
+        after = os.fstat(stream.fileno())
+        if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+                or count != before.st_size):
+            return {'status': 'unavailable', 'reason': 'output_changed'}
+        text = tail.decode('utf-8', errors='replace')
+        # Enrolled clean public acquisition only; additionally suppress accidental
+        # URL credentials/query/fragment and common credential-shaped diagnostics.
+        text = re.sub(r'https?://[^\s<>]+', lambda m: re.sub(
+            r'(?<=//)[^/@]+@', '[redacted]@', m[0].split('?')[0].split('#')[0]), text)
+        text = re.sub(r'(?im)authorization\s*[:=][^\r\n]*', 'Authorization: [redacted]', text)
+        text = re.sub(r'(?im)(authorization\s*[:=]\s*|bearer\s+|(?:token|password|client_secret)\s*[:=]\s*)[^\s]+',
+                      r'\1[redacted]', text)
+        return {'status': 'available', 'bytes': count, 'sha256': sha.hexdigest(),
+                'tail_bytes': len(tail), 'tail_cap_bytes': PUBLIC_TAIL_BYTES,
+                'truncated': count > len(tail), 'sanitized_tail': text}
+    except (OSError, ValueError):
+        return {'status': 'unavailable', 'reason': 'output_unreadable'}
+
+
+def export_public_failure(workspace, name, receipt, outputs):
+    value = {'version': 1, 'phase': name, 'exit': receipt['exit'],
+             'stop_reason': receipt['stop_reason'], 'outputs': outputs,
+             'scope': 'enrolled_clean_public_acquisition_only'}
+    payload = json.dumps(value, ensure_ascii=True, sort_keys=True) + '\n'
+    try:
+        path = workspace / (name + '.failure.json')
+        with path.open('w') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        receipt['failure_diagnostic'] = {'status': 'persisted', 'file': path.name,
+                                       'sha256': hashlib.sha256(payload.encode()).hexdigest()}
+    except OSError:
+        receipt['failure_diagnostic'] = {'status': 'persistence_unavailable'}
+    # Single JSON line: child output cannot become a GitHub workflow command.
+    print('PUBLIC_ACQUISITION_FAILURE ' + payload.rstrip('\n'), flush=True)
+
+
+def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, network_policy=DENY, cache_limit=None, disk_root=None, disk_limit=None, file_limit=None, public_acquisition_diagnostics=False):
+    if public_acquisition_diagnostics and (not re.fullmatch(
+            r"source-[0-2]|public-submodules-[1-9][0-9]*|public-closure", name)
+            or file_limit is None or not 0 < file_limit <= PUBLIC_LOG_LIMIT):
+        raise ValueError("unreviewed_public_diagnostic_scope")
+    outputs = None
     known, peak, reason = set(), 0, None
     began = time.monotonic()
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'LANG', 'DEVELOPER_DIR', 'TMPDIR')
@@ -326,7 +390,7 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
             'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execv(sys.argv[2],sys.argv[2:])',
             str(file_limit), *launch]
 
-    with (workspace / (name + '.stdout')).open('wb') as stdout, (workspace / (name + '.stderr')).open('wb') as stderr:
+    with (workspace / (name + '.stdout')).open('w+b') as stdout, (workspace / (name + '.stderr')).open('w+b') as stderr:
         child = subprocess.Popen(launch, cwd=source, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             while child.poll() is None:
@@ -359,10 +423,15 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
                 except subprocess.TimeoutExpired:
                     os.killpg(child.pid, signal.SIGKILL)
             code = child.wait()
+        if public_acquisition_diagnostics and (code != 0 or reason):
+            outputs = {'stdout': public_log_diagnostic(stdout),
+                       'stderr': public_log_diagnostic(stderr)}
     receipt = {'exit': code, 'stop_reason': reason, 'family_and_helper_rss_peak_bytes': peak,
                'seconds': time.monotonic() - began, 'sampling_is_not_kernel_oom_protection': True,
                'per_file_kernel_limit_bytes': file_limit, 'scoped_disk_limit_bytes': disk_limit,
                'shared_helper_ownership_not_inferred': True}
+    if outputs is not None:
+        export_public_failure(workspace, name, receipt, outputs)
     (workspace / (name + '.receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')
     if code != 0 or reason:
         raise ValueError('bounded_phase_failed_read_exact_receipt_no_retry')

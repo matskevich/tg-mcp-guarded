@@ -216,3 +216,18 @@ case with actual network-free `git submodule init`. this source correction is
 not a second measurement: no push, job, bootstrap fetch or actual submodule
 initialization is authorized until independent review. phase acceptance and
 all reviewed resource/network controls remain unchanged.
+
+### public acquisition failure diagnostics
+
+Only enrolled clean public acquisition phases opt into failure diagnostics. Before
+raising on a child exit or sampled stop, the driver persists a failure JSON and
+prints one escaped JSON line: exit/stop reason, whole-output SHA256/byte counts,
+and the last 4096 bytes per stream (sanitized, explicitly truncated). It reads the
+already-open child descriptors, never a supplied file path; unavailable/changed
+outputs and persistence failure remain explicit. This is scoped diagnostics, not
+a universal secret filter. Normal tests and other phases do not export output.
+No argv/environment or arbitrary owner files are logged. Existing resource,
+network, source-conservation and accepted-phase gates remain unchanged.
+
+The terminal public-submodules-1 exit from run47014417046 has no exported stderr;
+its cause remains unknown. New diagnostics cannot recover that ephemeral output.

@@ -220,7 +220,7 @@ def run(root, version):
         if remaining <= 0:
             raise ValueError('public_acquisition_deadline')
         driver.bounded_run(argv, root, root, 'source-' + str(index), memory, remaining,
-                           network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2)
+                           network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2, public_acquisition_diagnostics=True)
     audit = audit_source(source)
     # Audit each nested transport BEFORE its first network use; no SSH/auth fallback.
     pending, visited = [(source, ROOT_ORIGIN, driver.UPSTREAM)], set()
@@ -238,7 +238,7 @@ def run(root, version):
         if remaining <= 0:
             raise ValueError('public_acquisition_deadline')
         driver.bounded_run(['git', '-c', 'credential.helper=', 'submodule', 'update', '--init', '--jobs', '2'],
-            item, root, 'public-submodules-' + str(len(visited)), memory, remaining, network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2)
+            item, root, 'public-submodules-' + str(len(visited)), memory, remaining, network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2, public_acquisition_diagnostics=True)
         for binding in bindings:
             child = (item / binding['path']).resolve()
             if source not in child.parents:
@@ -266,7 +266,7 @@ def run(root, version):
         '--', driver.PRIMITIVE, '//submodules/InstantPageUI:Issue89IPCProbe']
     driver.conserve_source(manifest)
     driver.bounded_run(fetch, source, work, 'public-closure', memory,
-        max(1, 900 - (time.time() - began)), network_policy=FETCH_POLICY, cache_limit=3 * GIB, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2)
+        max(1, 900 - (time.time() - began)), network_policy=FETCH_POLICY, cache_limit=3 * GIB, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2, public_acquisition_diagnostics=True)
     proof = driver.conserve_source(manifest)
     cache = work / 'repository-cache'
     files = [p for p in cache.rglob('*') if p.is_file() and not p.is_symlink()]
