@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import selectors
 import signal
 import stat
 import subprocess
@@ -324,24 +325,150 @@ def rollback(workspace):
     return {'rollback': 'exact_four_test_paths', 'production_changed': False, 'conservation': proof}
 
 
+class ObservationUnavailable(ValueError):
+    """Fixed vocabulary only: never retain exception text/argv/paths/output."""
+    def __init__(self, stage, error=None, *, code='unavailable', command_id=None, outputs=None):
+        if stage not in {'ps_capture', 'ps_parse', 'statvfs', 'du_capture', 'du_parse',
+                         'cache_prepare', 'cache_scan', 'cache_stat'}:
+            raise ValueError('unknown_resource_stage')
+        if code not in {'unavailable', 'timeout', 'output_bound', 'missing_entry', 'permission_denied',
+                        'not_permitted', 'io_error', 'no_space', 'command_failed', 'root_not_observed',
+                        'invalid_data', 'observation_bound', 'unsupported_type'}:
+            raise ValueError('unknown_resource_failure_code')
+        classes = {'OSError', 'FileNotFoundError', 'PermissionError', 'ValueError',
+                   'UnicodeDecodeError', 'TimeoutExpired', 'CalledProcessError', 'FileExistsError',
+                   'NotADirectoryError', 'IsADirectoryError', 'ProcessLookupError', 'InterruptedError',
+                   'BrokenPipeError', 'ChildProcessError', 'TimeoutError'}
+        self.detail = {'version': 1, 'stage': stage, 'code': code,
+                       'exception_class': type(error).__name__ if type(error).__name__ in classes else None,
+                       'errno': error.errno if isinstance(error, OSError) and type(error.errno) is int else None,
+                       'fixed_command': command_id,
+                       'command_exit': error.returncode if isinstance(error, subprocess.CalledProcessError) else None}
+        if outputs is not None: self.detail['capture'] = outputs
+        super().__init__('resource_observation_unavailable ' + json.dumps(self.detail, sort_keys=True))
+
+
+def resource_command(command_id, root=None):
+    """Only fixed ps/du. Bounded pipes, deadline, no arbitrary diagnostic strings."""
+    if command_id == 'ps': argv, limit = ['/bin/ps', '-axo', 'pid=,ppid=,rss=,comm='], 1024 * 1024
+    elif command_id == 'du': argv, limit = ['/usr/bin/du', '-sk', str(root)], 16384
+    else: raise ValueError('unknown_resource_command')
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'LANG') if k in os.environ}
+    env.update(LANG='C', LC_ALL='C')
+    buffers = {'stdout': bytearray(), 'stderr': bytearray()}
+    counts = {'stdout': 0, 'stderr': 0}
+    limits = {'stdout': limit, 'stderr': 4096}
+    child, selector = None, selectors.DefaultSelector()
+    stage = command_id + '_capture'
+    try:
+        child = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for name in buffers: selector.register(getattr(child, name), selectors.EVENT_READ, name)
+        end = time.monotonic() + 30
+        while selector.get_map():
+            if time.monotonic() >= end:
+                raise ObservationUnavailable(stage, subprocess.TimeoutExpired(command_id, 30), code='timeout', command_id=command_id, outputs=counts.copy())
+            for key, _ in selector.select(timeout=0.1):
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj); continue
+                name = key.data; counts[name] += len(chunk)
+                if counts[name] > limits[name]:
+                    raise ObservationUnavailable(stage, code='output_bound', command_id=command_id, outputs=counts.copy())
+                buffers[name].extend(chunk)
+        code = child.wait(timeout=max(0.001, end - time.monotonic()))
+        if code:
+            # Classify only fixed English diagnostics under LANG=C; no message leaks.
+            text = bytes(buffers['stderr']).lower()
+            reason = next((name for phrase, name in [(b'no such file', 'missing_entry'),
+                (b'permission denied', 'permission_denied'), (b'operation not permitted', 'not_permitted'),
+                (b'input/output error', 'io_error'), (b'no space left', 'no_space')]
+                if phrase in text), 'command_failed')
+            raise ObservationUnavailable(stage, subprocess.CalledProcessError(code, command_id), code=reason, command_id=command_id, outputs=counts.copy())
+        return bytes(buffers['stdout']).decode('utf-8', errors='strict')
+    except ObservationUnavailable: raise
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise ObservationUnavailable(stage, error, command_id=command_id, outputs=counts.copy()) from None
+    finally:
+        selector.close()
+        if child is not None:
+            if child.poll() is None: child.kill()  # only this owned fixed ps/du child
+            child.wait(timeout=5)
+            child.stdout.close(); child.stderr.close()
+
+
 def process_usage(root_pid, known):
-    rows = command(['/bin/ps', '-axo', 'pid=,ppid=,rss=,comm=']).splitlines()
+    rows = resource_command('ps').splitlines()
     processes = {}
-    for row in rows:
-        fields = row.split(None, 3)
-        if len(fields) == 4:
-            processes[int(fields[0])] = (int(fields[1]), int(fields[2]), fields[3])
+    try:
+        for row in rows:
+            if not row.strip(): continue
+            fields = row.split(None, 3)
+            if len(fields) != 4: raise ValueError('invalid_ps_row')
+            pid, parent, rss = map(int, fields[:3])
+            if pid < 0 or parent < 0 or rss < 0 or pid in processes: raise ValueError('invalid_ps_value')
+            processes[pid] = (parent, rss, fields[3])
+        if root_pid not in processes:
+            raise ObservationUnavailable('ps_parse', code='root_not_observed', command_id='ps')
+    except ValueError as error:
+        if isinstance(error, ObservationUnavailable): raise
+        raise ObservationUnavailable('ps_parse', error, code='invalid_data', command_id='ps') from None
     known.add(root_pid)
     while True:
         children = {pid for pid, (parent, _, _) in processes.items() if parent in known}
-        if children <= known:
-            break
+        if children <= known: break
         known.update(children)
-    # Count shared simulator/test helpers conservatively too; never signal them.
+    # Missing exited descendants aren't stale RSS; count only current ps rows.
+    # Missing root is unknown, never a successful zero observation.
     helpers = {pid for pid, (_, _, name) in processes.items() if any(word in name for word in
                ('CoreSimulator', 'simdiskimaged', 'testmanagerd', 'xctest', 'Simulator.app'))}
     return sum(processes[pid][1] * 1024 for pid in (known | helpers) & processes.keys())
 
+
+def disk_usage(root):
+    value = resource_command('du', root)
+    try:
+        rows = value.splitlines()
+        if len(rows) != 1 or len(rows[0].split(None, 1)) != 2: raise ValueError('invalid_du_row')
+        count = int(rows[0].split(None, 1)[0])
+        if count < 0: raise ValueError('invalid_du_count')
+        return count * 1024
+    except ValueError as error:
+        raise ObservationUnavailable('du_parse', error, code='invalid_data', command_id='du') from None
+
+
+def volume_usage(workspace):
+    try:
+        fs = os.statvfs(workspace)
+        if type(fs.f_bavail) is not int or type(fs.f_frsize) is not int or fs.f_bavail < 0 or fs.f_frsize <= 0:
+            raise ValueError('invalid_statvfs')
+        return fs.f_bavail * fs.f_frsize
+    except (OSError, ValueError) as error:
+        raise ObservationUnavailable('statvfs', error) from None
+
+
+def cache_usage(root):
+    total, seen, pending = 0, 0, [root]
+    end = time.monotonic() + 30
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode): raise ValueError('invalid_cache_root')
+    except (OSError, ValueError) as error:
+        raise ObservationUnavailable('cache_scan', error) from None
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as scan:
+                for entry in scan:
+                    seen += 1
+                    if seen > 1000000 or time.monotonic() >= end:
+                        raise ObservationUnavailable('cache_scan', code='observation_bound')
+                    try: st = entry.stat(follow_symlinks=False)
+                    except OSError as error: raise ObservationUnavailable('cache_stat', error) from None
+                    if stat.S_ISDIR(st.st_mode): pending.append(Path(entry.path))
+                    elif stat.S_ISREG(st.st_mode): total += st.st_size
+                    elif not stat.S_ISLNK(st.st_mode):
+                        raise ObservationUnavailable('cache_stat', code='unsupported_type')
+        except ObservationUnavailable: raise
+        except OSError as error: raise ObservationUnavailable('cache_scan', error) from None
+    return total
 
 
 PUBLIC_TAIL_BYTES = 4096
@@ -409,6 +536,15 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
         raise ValueError("unreviewed_public_diagnostic_scope")
     outputs = None
     known, peak, reason = set(), 0, None
+    observation_failure, observation_stage = None, 'ps_capture'
+    cache_root = workspace / 'repository-cache'
+    if cache_limit is not None:
+        # A real empty directory before launch; later disappearance is unknown.
+        try:
+            cache_root.mkdir(exist_ok=True)
+            if not stat.S_ISDIR(cache_root.lstat().st_mode):
+                raise ObservationUnavailable('cache_prepare', code='unsupported_type')
+        except OSError as error: raise ObservationUnavailable('cache_prepare', error) from None
     began = time.monotonic()
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'LANG', 'DEVELOPER_DIR', 'TMPDIR')
            if key in os.environ}
@@ -423,26 +559,31 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
         child = subprocess.Popen(launch, cwd=source, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             while child.poll() is None:
+                observation_stage = 'ps_capture'
                 peak = max(peak, process_usage(child.pid, known))
-                fs = os.statvfs(workspace)
-                disk_bytes = int(command(['/usr/bin/du', '-sk', str(disk_root or workspace)]).split()[0]) * 1024 if disk_limit else 0
-                cached = sum(p.stat().st_size for p in (workspace / 'repository-cache').rglob('*')
-                             if p.is_file() and not p.is_symlink()) if cache_limit else 0
+                observation_stage = 'statvfs'
+                free_bytes = volume_usage(workspace)
+                observation_stage = 'du_capture'
+                disk_bytes = disk_usage(disk_root or workspace) if disk_limit else 0
+                observation_stage = 'cache_scan'
+                cached = cache_usage(cache_root) if cache_limit else 0
                 if disk_limit is not None and disk_bytes > disk_limit:
                     reason = 'scoped_total_disk_budget_reached'
                 elif cache_limit is not None and cached > cache_limit:
                     reason = 'dependency_cache_byte_budget_reached'
                 elif peak > memory_bytes:
                     reason = 'measured_family_plus_simulator_helpers_exceeds_budget'
-                elif fs.f_bavail * fs.f_frsize < 2 * 1024 ** 3:
+                elif free_bytes < 2 * 1024 ** 3:
                     reason = 'disk_reserve_reached'
                 elif time.monotonic() - began > seconds:
                     reason = 'phase_time_limit'
                 if reason:
                     break
                 time.sleep(0.25)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             reason = 'resource_observation_unavailable'
+            observation_failure = (error.detail if isinstance(error, ObservationUnavailable)
+                                   else ObservationUnavailable(observation_stage, error).detail)
         finally:
             if child.poll() is None:
                 # Only this newly created fixture process group; no host services.
@@ -459,6 +600,8 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
                'seconds': time.monotonic() - began, 'sampling_is_not_kernel_oom_protection': True,
                'per_file_kernel_limit_bytes': file_limit, 'scoped_disk_limit_bytes': disk_limit,
                'shared_helper_ownership_not_inferred': True}
+    if observation_failure is not None:
+        receipt['resource_observation'] = observation_failure
     if outputs is not None:
         export_public_failure(workspace, name, receipt, outputs)
     (workspace / (name + '.receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')

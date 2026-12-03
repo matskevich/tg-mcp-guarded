@@ -177,7 +177,7 @@ def test_real_resources_fail_closed(tmp_path, bad):
 
 
 def test_family_measurement_includes_descendants_and_shared_simulator_helpers(monkeypatch):
-    monkeypatch.setattr(driver, 'command', lambda *args: '10 1 5 fixture\n11 10 7 swiftc\n12 11 8 clang\n20 1 9 CoreSimulator\n99 1 999 unrelated')
+    monkeypatch.setattr(driver, 'resource_command', lambda *args: '10 1 5 fixture\n11 10 7 swiftc\n12 11 8 clang\n20 1 9 CoreSimulator\n99 1 999 unrelated')
     known = set()
     assert driver.process_usage(10, known) == (5 + 7 + 8 + 9) * 1024
     assert known == {10, 11, 12}

@@ -318,3 +318,44 @@ repository/label resolution is **unproved** despite pinned option/source review
 and argv coverage. real archive verification, complete-tree fit, actual Apple
 consumer/analysis/IPC/primitive, fullsync 26.5, full bubble and intended iOS remain
 unaccepted. independent review precedes any real acquisition/job/push.
+
+
+## resource observation provenance candidate (source204)
+
+actual run47040971752 passed Lean stream, public closure and deny-all/nofetch
+analysis. IPC stopped with `resource_observation_unavailable`; the underlying
+historical exception is unknown. no OOM/cap/test assertion inference is made.
+this candidate adds source-only attribution, not an automatic retry or a claim
+that a transient `du`/file race caused that failure.
+
+receipts retain the stop and add a fixed vocabulary: `ps_capture`, `ps_parse`,
+`statvfs`, `du_capture`, `du_parse`, `cache_prepare`, `cache_scan`, `cache_stat`;
+allowlisted exception class/errno, fixed command id/exit, bounded observed output
+byte counts and allowlisted reason codes. no exception message, raw command
+output, argv, path, environment, process name, token or account data is exported.
+English diagnostic classification uses only fixed phrase-to-code mappings;
+unknown diagnostics stay unknown. JSON strings contain no raw workflow commands.
+
+only fixed `ps`/`du` subprocesses are enrolled. pipe capture stops at 1 MiB ps
+stdout / 16 KiB du stdout / 4 KiB stderr and the existing 30-second command
+timeout. exceeding a bound is unavailable, never truncation into a valid sample.
+only those newly owned command processes are killed on command failure; shared
+simulator helpers remain measurement-only. existing fixture process-group stop
+semantics and the physical 512 MiB kernel wrapper are unchanged.
+
+malformed/duplicate/negative process rows or a missing current owned root stop.
+PID0 kernel rows are valid; exited descendants contribute no stale RSS, while
+current descendants and shared helpers continue to count. `du` must return one
+nonnegative size row. statvfs must supply real valid integers. cache traversal
+uses explicit scandir/stat errors, no silent glob disappearance; missing root,
+scan/stat failure, unsupported type or a 30-second/one-million-entry observation
+bound stops. symlinks are not followed. a real empty cache directory is created
+before the owned phase starts, so initial creation is measured, not a missing
+cache zero fallback. disappearance thereafter remains unavailable.
+
+there are no retries, cached estimates, zero fallbacks, sampler removal, target
+changes or resource/phase-budget increases. successful observations still drive
+the original memory/disk/cache/reserve/time stop conditions. bounded synthetic
+pipe/parse/disappearance and owned-process stop fixtures cover only this source
+contract; a new Apple measurement requires separate independent review. IPC/XML,
+primitive, fullsync26.5, full bubble and intended iOS outcome remain open.
