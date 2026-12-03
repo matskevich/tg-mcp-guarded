@@ -1,0 +1,368 @@
+"""Disposable, unsigned simulator characterization; no download or CI dispatch code.
+
+No production Make.py/signing route is changed. All runner execution is separately
+reviewed; this source entrypoint does not grant API/account/provider access.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+UPSTREAM = '4334a025cfdfcbf10ed5d98d5f07914797e7c19f'
+BAZEL_SHA = 'dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6'
+BAZEL_URL = 'https://github.com/bazelbuild/bazel/releases/download/9.2.0/bazel-9.2.0-darwin-arm64'
+BUILD_SHA = 'd08e73829d3b3a817607c77a6ba12bad6f1abddb2974cd16c15944f033b34c18'
+CORE_FIXTURE_SHA = '4c42be7f1406deb77bf2453d7412e58b4b022292abe682683da37c77299b1993'
+FIXTURE_SHA = '75b318233a63c8007758c148f283ed088c786bce8403c9a401340aef8213c94a'
+SYNC = ['//submodules/TelegramCore:TelegramCoreTests',
+        '//submodules/TelegramCore:TelegramCoreTestsLeanSyncCore',
+        '//submodules/TelegramCore/SyncCore/...', '//third-party/lean-runtime/...']
+PRIMITIVE = '//submodules/InstantPageUI:Issue89CharacterizationTests'
+DENY = '(version 1) (allow default) (deny network*)'
+HERE = Path(__file__).resolve().parent
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def command(argv, *, cwd=None, timeout=30):
+    # No resolved credentials/owner profile/modified HOME are forwarded.
+    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'LANG', 'DEVELOPER_DIR', 'TMPDIR')
+           if key in os.environ}
+    return subprocess.run(argv, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout, check=True).stdout
+
+
+def source_resources(source):
+    root = Path(source)
+    paths = ['Telegram/Telegram-iOS/en.lproj/Localizable.strings',
+             'build-system/GenerateStrings/GenerateStrings.py',
+             'submodules/TelegramUI/BUILD', 'Tests/ComposerHarness/BUILD']
+    result = {}
+    for path in paths:
+        item = root / path
+        if not item.is_file() or item.stat().st_size == 0:
+            raise ValueError('real_resource_input_missing')
+        if item.read_bytes().startswith(b'version https://git-lfs.github.com/spec/'):
+            raise ValueError('resource_is_unresolved_lfs_pointer')
+        result[path] = {'sha256': digest(item), 'bytes': item.stat().st_size}
+    return result
+
+
+def inspect(bazel, source):
+    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
+        raise ValueError('actual_apple_arm64_required')
+    path = Path(bazel).resolve(strict=True)
+    if digest(path) != BAZEL_SHA:
+        raise ValueError('pinned_bazel_missing_no_automatic_download')
+    version = command([str(path), '--ignore_all_rc_files', '--batch', 'version', '--gnu_format'])
+    if 'bazel 9.2.0' not in version:
+        raise ValueError('pinned_bazel_version_required')
+    xcode = command(['/usr/bin/xcodebuild', '-version'])
+    if not xcode.startswith('Xcode 27.1\n'):
+        raise ValueError('pinned_xcode_required')
+    runtime = json.loads(command(['/usr/bin/xcrun', 'simctl', 'list', 'runtimes', '--json']))
+    devices = json.loads(command(['/usr/bin/xcrun', 'simctl', 'list', 'devicetypes', '--json']))
+    sdk = command(['/usr/bin/xcrun', '--sdk', 'iphonesimulator', '--show-sdk-path']).strip()
+    return {'at': time.time(), 'platform': 'Darwin-arm64', 'bazel': str(path), 'bazel_sha256': digest(path),
+            'xcode': xcode, 'sdk': sdk,
+            'sdk_version': command(['/usr/bin/xcrun', '--sdk', 'iphonesimulator', '--show-sdk-version']).strip(),
+            'resources': source_resources(source), 'runtimes': runtime['runtimes'], 'device_types': devices['devicetypes'],
+            'memory_bytes': int(command(['/usr/sbin/sysctl', '-n', 'hw.memsize']).strip()),
+            'execution_accepted': False, 'ipc_egress_analysis_test_acceptance': 'not_yet_run'}
+
+
+def select_runtime(report, version):
+    if version != '26.5' and not re.fullmatch(r'27\.\d+(?:\.\d+)?', version):
+        raise ValueError('only_pinned_or_explicit_27_characterization')
+    matches = [r for r in report['runtimes'] if r.get('isAvailable') is True and r.get('version') == version
+               and r.get('identifier', '').startswith('com.apple.CoreSimulator.SimRuntime.iOS-')]
+    if len(matches) != 1 or not any(d.get('name') == 'iPhone 17' for d in report['device_types']):
+        raise ValueError('actual_installed_runtime_and_device_required_no_install')
+    return {'version': version, 'identifier': matches[0]['identifier'], 'device': 'iPhone 17',
+            'acceptance': 'pinned_simulator' if version == '26.5' else '27.x_characterization_only',
+            'intended_device_accepted': False}
+
+
+def configuration(bazel):
+    # Unsigned simulator build constants, not a profile/account/API permission.
+    # 0/empty are explicitly ABSENT credentials, never advertised as enrollment.
+    # The real BuildConfig library still compiles unchanged; no Swift/C stubs.
+    return {
+        'telegram_bazel_path': str(bazel), 'telegram_use_xcode_managed_codesigning': False,
+        'telegram_bundle_id': 'org.telegram.offline.characterization', 'telegram_api_id': '0',
+        'telegram_api_hash': '', 'telegram_team_id': '', 'telegram_is_internal_build': '0',
+        'telegram_is_appstore_build': '0', 'telegram_appstore_id': '0',
+        'telegram_app_specific_url_scheme': 'offline-characterization', 'telegram_premium_iap_product_id': '',
+        'telegram_aps_environment': '', 'telegram_enable_siri': False, 'telegram_enable_icloud': False,
+        'telegram_enable_watch': True, 'telegram_has_widget_runtime_extension': False,
+    }
+
+
+def prepare(source, workspace, report, version):
+    source, workspace = Path(source).resolve(), Path(workspace).resolve()
+    if workspace == source or workspace in source.parents or source in workspace.parents:
+        raise ValueError('separate_disposable_workspace_required')
+    if command(['git', 'rev-parse', 'HEAD'], cwd=source).strip() != UPSTREAM:
+        raise ValueError('wrong_source_revision')
+    if command(['git', 'status', '--porcelain'], cwd=source):
+        raise ValueError('source_not_clean')
+    build = source / 'submodules/InstantPageUI/BUILD'
+    fixture = source / 'submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift'
+    if digest(build) != BUILD_SHA or fixture.exists() or digest(HERE / fixture.name) != FIXTURE_SHA:
+        raise ValueError('source_or_fixture_drift')
+    selected = select_runtime(report, version)
+    core = source / 'submodules/TelegramCore/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift'
+    if core.exists() or digest(HERE.parent / 'ios-linked-discussion' / core.name) != CORE_FIXTURE_SHA:
+        raise ValueError('core_fixture_drift_or_existing_copy')
+    if (source / 'submodules/InstantPageUI/Issue89Readiness').exists():
+        raise ValueError('test_probe_path_already_exists')
+    workspace.mkdir(parents=True, exist_ok=False)
+    repo = workspace / 'configuration'
+    repo.mkdir()
+    (repo / 'MODULE.bazel').write_text('module(name = "build_configuration")\n')
+    (repo / 'BUILD').write_text('exports_files(["variables.bzl"])\n')
+    (repo / 'provisioning').mkdir()
+    (repo / 'provisioning/BUILD').write_text('exports_files([])\n')
+    values = configuration(report['bazel'])
+    (repo / 'variables.bzl').write_text(''.join(f'{key} = {value!r}\n' for key, value in values.items()))
+    # Preserve every upstream target, including its intended 26.5 runner. This
+    # additive test-only alias selects only the actually observed explicit runtime.
+    alias = f'''
+# disposable characterization only; original runner and production target unchanged
+ios_test_runner(
+    name = "Issue89CharacterizationRunner",
+    device_type = "iPhone 17",
+    os_version = "{version}",
+)
+ios_unit_test(
+    name = "Issue89CharacterizationTests",
+    minimum_os_version = "15.0",
+    runner = ":Issue89CharacterizationRunner",
+    resources = ["//submodules/TelegramUI:MathFontResources"],
+    deps = [":InstantPageUITestsLib"],
+)
+'''
+    alias += '''
+swift_library(
+    name = "Issue89IPCProbeLib",
+    testonly = True,
+    srcs = ["Issue89Readiness/IPCProbe.swift"],
+)
+ios_unit_test(
+    name = "Issue89IPCProbe",
+    minimum_os_version = "15.0",
+    runner = ":Issue89CharacterizationRunner",
+    deps = [":Issue89IPCProbeLib"],
+)
+'''
+    original = build.read_bytes()
+    (workspace / 'original.BUILD').write_bytes(original)
+    (workspace / 'alias.bzl.txt').write_text(alias)
+    build.write_bytes(original + alias.encode())
+    fixture.write_bytes((HERE / fixture.name).read_bytes())
+    probe = source / 'submodules/InstantPageUI/Issue89Readiness/IPCProbe.swift'
+    probe.parent.mkdir(exist_ok=False)
+    probe.write_bytes((HERE / 'IPCProbe.swift').read_bytes())
+    core.parent.mkdir(parents=True, exist_ok=True)
+    core.write_bytes((HERE.parent / 'ios-linked-discussion' / core.name).read_bytes())
+    manifest = {'source': str(source), 'workspace': str(workspace), 'source_revision': UPSTREAM,
+                'original_build_sha256': BUILD_SHA, 'installed_build_sha256': digest(build),
+                'fixture_sha256': FIXTURE_SHA, 'core_fixture_sha256': CORE_FIXTURE_SHA,
+                'ipc_probe_sha256': digest(HERE / 'IPCProbe.swift'), 'runtime': selected, 'report': report,
+                'credentials_enrolled': False, 'profile_created': False,
+                'configuration_sha256': digest(repo / 'variables.bzl'), 'execution_accepted': False}
+    (workspace / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    return manifest
+
+
+def bazel_command(manifest, phase):
+    workspace = Path(manifest['workspace'])
+    start = [manifest['report']['bazel'], '--nosystem_rc', '--nohome_rc', '--batch', '--output_user_root=' + str(workspace / 'bazel-user')]
+    common = ['--override_module=build_configuration=' + str(workspace / 'configuration'),
+              '--repository_cache=' + str(workspace / 'repository-cache'), '--nofetch',
+              '--jobs=2', '--local_test_jobs=2', '--features=swift.use_global_module_cache',
+              '-c', 'dbg', '--ios_multi_cpus=sim_arm64', '--watchos_cpus=arm64_32',
+              '--@build_bazel_rules_swift//swift:copt=-j', '--@build_bazel_rules_swift//swift:copt=2',
+              '--//Telegram:disableProvisioningProfiles', '--define=buildNumber=10000']
+    if phase == 'analysis':
+        return start + ['build', '--nobuild'] + common + ['--', PRIMITIVE, *SYNC]
+    flags = ['--cache_test_results=no', '--test_output=errors', '--build_tests_only', '--keep_going']
+    if phase == 'ipc':
+        return start + ['test'] + flags + common + ['--', '//submodules/InstantPageUI:Issue89IPCProbe']
+    if phase == 'fullsync':
+        return start + ['test'] + flags + common + ['--', *SYNC]
+    if phase == 'primitive':
+        return start + ['test'] + flags + common + [
+            '--test_filter=LinkedDiscussionRichParagraphLayoutTests', '--', PRIMITIVE]
+    raise ValueError('unknown_phase')
+
+
+def rollback(workspace):
+    workspace = Path(workspace)
+    m = json.loads((workspace / 'manifest.json').read_text())
+    source = Path(m['source'])
+    build = source / 'submodules/InstantPageUI/BUILD'
+    fixture = source / 'submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift'
+    probe = source / 'submodules/InstantPageUI/Issue89Readiness/IPCProbe.swift'
+    core = source / 'submodules/TelegramCore/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift'
+    if (digest(core) != CORE_FIXTURE_SHA or digest(build) != m['installed_build_sha256'] or digest(fixture) != FIXTURE_SHA
+            or digest(probe) != digest(HERE / 'IPCProbe.swift')):
+        raise ValueError('rollback_drift_preserve_unknown')
+    original = (workspace / 'original.BUILD').read_bytes()
+    if hashlib.sha256(original).hexdigest() != BUILD_SHA:
+        raise ValueError('rollback_preimage_corrupt')
+    build.write_bytes(original)
+    fixture.unlink()
+    probe.unlink()
+    probe.parent.rmdir()
+    core.unlink()
+    return {'rollback': 'exact_four_test_paths', 'production_changed': False}
+
+
+def process_usage(root_pid, known):
+    rows = command(['/bin/ps', '-axo', 'pid=,ppid=,rss=,comm=']).splitlines()
+    processes = {}
+    for row in rows:
+        fields = row.split(None, 3)
+        if len(fields) == 4:
+            processes[int(fields[0])] = (int(fields[1]), int(fields[2]), fields[3])
+    known.add(root_pid)
+    while True:
+        children = {pid for pid, (parent, _, _) in processes.items() if parent in known}
+        if children <= known:
+            break
+        known.update(children)
+    # Count shared simulator/test helpers conservatively too; never signal them.
+    helpers = {pid for pid, (_, _, name) in processes.items() if any(word in name for word in
+               ('CoreSimulator', 'simdiskimaged', 'testmanagerd', 'xctest', 'Simulator.app'))}
+    return sum(processes[pid][1] * 1024 for pid in (known | helpers) & processes.keys())
+
+
+def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600):
+    known, peak, reason = set(), 0, None
+    began = time.monotonic()
+    env = {key: os.environ[key] for key in ('HOME', 'PATH', 'LANG', 'DEVELOPER_DIR', 'TMPDIR')
+           if key in os.environ}
+    with (workspace / (name + '.stdout')).open('wb') as stdout, (workspace / (name + '.stderr')).open('wb') as stderr:
+        child = subprocess.Popen(['/usr/bin/sandbox-exec', '-p', DENY, *argv], cwd=source,
+            env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+        try:
+            while child.poll() is None:
+                peak = max(peak, process_usage(child.pid, known))
+                fs = os.statvfs(workspace)
+                if peak > memory_bytes:
+                    reason = 'measured_family_plus_simulator_helpers_exceeds_budget'
+                elif fs.f_bavail * fs.f_frsize < 2 * 1024 ** 3:
+                    reason = 'disk_reserve_reached'
+                elif time.monotonic() - began > seconds:
+                    reason = 'phase_time_limit'
+                if reason:
+                    break
+                time.sleep(0.25)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            reason = 'resource_observation_unavailable'
+        finally:
+            if child.poll() is None:
+                # Only this newly created fixture process group; no host services.
+                os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+            code = child.wait()
+    receipt = {'exit': code, 'stop_reason': reason, 'family_and_helper_rss_peak_bytes': peak,
+               'seconds': time.monotonic() - began, 'sampling_is_not_kernel_oom_protection': True,
+               'shared_helper_ownership_not_inferred': True}
+    (workspace / (name + '.receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')
+    if code != 0 or reason:
+        raise ValueError('bounded_phase_failed_read_exact_receipt_no_retry')
+    return receipt
+
+
+def execute(workspace, phase):
+    workspace = Path(workspace).resolve()
+    manifest = json.loads((workspace / 'manifest.json').read_text())
+    source = Path(manifest['source'])
+    if digest(source / 'submodules/InstantPageUI/BUILD') != manifest['installed_build_sha256']:
+        raise ValueError('prepared_source_drift')
+    if (digest(source / 'submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift') != FIXTURE_SHA
+            or digest(source / 'submodules/InstantPageUI/Issue89Readiness/IPCProbe.swift') != manifest['ipc_probe_sha256']
+            or digest(source / 'submodules/TelegramCore/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift') != CORE_FIXTURE_SHA):
+        raise ValueError('fixture_drift')
+    if digest(workspace / 'configuration/variables.bzl') != manifest['configuration_sha256']:
+        raise ValueError('prepared_configuration_drift')
+    fresh = inspect(manifest['report']['bazel'], source)
+    if select_runtime(fresh, manifest['runtime']['version']) != manifest['runtime']:
+        raise ValueError('actual_runtime_changed')
+    if phase == 'fullsync':
+        # Original sync runners are not the new InstantPageUI alias. Never
+        # silently replace required 26.5 coverage with 27.x characterization.
+        select_runtime(fresh, '26.5')
+    # No token, profile, account initialization or API permission is provided.
+    # Probe loopback AND external denial independently before any test execution.
+    probe = """import errno,socket
+for address in [('127.0.0.1',9),('192.0.2.1',443)]:
+ try: socket.create_connection(address,timeout=1)
+ except OSError as e: assert e.errno in (errno.EPERM,errno.EACCES), 'deny_not_established'
+ else: raise AssertionError('network_allowed')
+print('independent_loopback_and_egress_denied')
+"""
+    budget = fresh['memory_bytes'] - 2 * 1024 ** 3
+    if budget <= 0:
+        raise ValueError('insufficient_host_headroom')
+    deny = bounded_run(['/usr/bin/python3', '-c', probe], source, workspace, 'egress', budget, 30)
+    if phase not in ('analysis', 'ipc'):
+        ipc = json.loads((workspace / 'ipc.receipt.json').read_text())
+        if ipc['exit'] != 0 or ipc['stop_reason']:
+            raise ValueError('real_simulator_ipc_not_accepted')
+    started = workspace / 'execution-start.json'
+    if not started.exists():
+        started.write_text(json.dumps({'at': time.time()}) + '\n')
+    remaining = 3600 - (time.time() - json.loads(started.read_text())['at'])
+    if remaining <= 0:
+        raise ValueError('total_one_hour_budget_exhausted_no_retry')
+    result = bounded_run(bazel_command(manifest, phase), source, workspace, phase, budget, remaining)
+    return {'phase': phase, 'egress': deny, 'result': result, 'runtime': manifest['runtime'],
+            'bubble_or_intended_device_accepted': False, 'model_provider_calls_authorized': False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='operation', required=True)
+    p = sub.add_parser('inspect'); p.add_argument('--bazel', required=True); p.add_argument('--source', required=True)
+    p = sub.add_parser('prepare')
+    for arg in ('source', 'workspace', 'report', 'os-version'):
+        p.add_argument('--' + arg, required=True)
+    p = sub.add_parser('commands'); p.add_argument('--workspace', required=True)
+    p = sub.add_parser('execute'); p.add_argument('--workspace', required=True)
+    p.add_argument('--phase', choices=['analysis', 'ipc', 'primitive', 'fullsync'], required=True)
+    p = sub.add_parser('rollback'); p.add_argument('--workspace', required=True)
+    args = parser.parse_args()
+    if args.operation == 'inspect':
+        result = inspect(args.bazel, args.source)
+    elif args.operation == 'prepare':
+        result = prepare(args.source, args.workspace, json.loads(Path(args.report).read_text()), args.os_version)
+    elif args.operation == 'commands':
+        manifest = json.loads((Path(args.workspace) / 'manifest.json').read_text())
+        result = {'commands': {phase: bazel_command(manifest, phase) for phase in ('analysis','ipc','primitive','fullsync')},
+                  'guard': ['/usr/bin/sandbox-exec', '-p', DENY], 'execution_accepted': False,
+                  'required_before_execution': ['actual IPC and independent egress denial',
+                      'pre-staged exact dependency closure --nofetch', 'whole-family measurement/resource gate']}
+    elif args.operation == 'execute':
+        result = execute(args.workspace, args.phase)
+    else:
+        result = rollback(args.workspace)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == '__main__':
+    main()
