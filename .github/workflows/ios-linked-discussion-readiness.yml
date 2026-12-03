@@ -1,0 +1,72 @@
+# SOURCE PROPOSAL ONLY: no push/dispatch before independent workflow review.
+name: Pinned simulator readiness characterization
+on:
+  push:
+    branches: [codex/ios-simulator-readiness-20261202]
+    paths:
+      - '.github/workflows/ios-linked-discussion-readiness.yml'
+      - 'tests/ios-simulator-readiness/**'
+permissions:
+  contents: read
+concurrency:
+  group: issue89-simulator-readiness-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  simulator-readiness:
+    if: github.repository == 'matskevich/tg-mcp-guarded' && github.event.repository.private == false
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Checkout only reviewed generic harness source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # existing pinned action
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            tests/ios-simulator-readiness
+            tests/ios-linked-discussion
+      - name: Explicit bounded PUBLIC pinned source and dependency acquisition
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -i HOME="$HOME" LANG=C.UTF-8 PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+            RUNNER_TEMP="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP/" \
+            DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer \
+            /usr/bin/python3 tests/ios-simulator-readiness/acquire.py \
+            --root "$RUNNER_TEMP/issue89-simulator-readiness" --os-version installed-27
+      - name: Actual unsigned analysis then real simulator IPC with independent egress denial
+        shell: bash
+        run: |
+          set -euo pipefail
+          for phase in analysis ipc; do
+            env -i HOME="$HOME" LANG=C.UTF-8 PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+              TMPDIR="$RUNNER_TEMP/" DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer \
+              /usr/bin/python3 tests/ios-simulator-readiness/driver.py execute \
+              --workspace "$RUNNER_TEMP/issue89-simulator-readiness/sim" --phase "$phase"
+          done
+      - name: Exact unchanged primitive only after IPC and remaining resource/time guards
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -i HOME="$HOME" LANG=C.UTF-8 PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+            TMPDIR="$RUNNER_TEMP/" DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer \
+            /usr/bin/python3 tests/ios-simulator-readiness/driver.py execute \
+            --workspace "$RUNNER_TEMP/issue89-simulator-readiness/sim" --phase primitive
+      - name: Hash-fenced disposable test-source rollback and bounded receipt metadata
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/issue89-simulator-readiness/sim"
+          if test -f "$work/manifest.json"; then
+            env -i HOME="$HOME" LANG=C.UTF-8 PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin \
+              /usr/bin/python3 tests/ios-simulator-readiness/driver.py rollback --workspace "$work"
+          fi
+          env -i HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" PATH=/usr/bin:/bin /usr/bin/python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'issue89-simulator-readiness'
+          for path in sorted(root.glob('**/*.receipt.json')):
+              print(path.relative_to(root), json.dumps(json.loads(path.read_text()), sort_keys=True))
+          PY

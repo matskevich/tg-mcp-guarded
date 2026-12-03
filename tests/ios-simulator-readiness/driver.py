@@ -14,7 +14,9 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 UPSTREAM = '4334a025cfdfcbf10ed5d98d5f07914797e7c19f'
@@ -39,6 +41,7 @@ def command(argv, *, cwd=None, timeout=30):
     # No resolved credentials/owner profile/modified HOME are forwarded.
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'LANG', 'DEVELOPER_DIR', 'TMPDIR')
            if key in os.environ}
+    env.update(GIT_TERMINAL_PROMPT='0', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null')
     return subprocess.run(argv, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout, check=True).stdout
 
 
@@ -311,19 +314,32 @@ def process_usage(root_pid, known):
     return sum(processes[pid][1] * 1024 for pid in (known | helpers) & processes.keys())
 
 
-def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600):
+def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, network_policy=DENY, cache_limit=None, disk_root=None, disk_limit=None, file_limit=None):
     known, peak, reason = set(), 0, None
     began = time.monotonic()
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'LANG', 'DEVELOPER_DIR', 'TMPDIR')
            if key in os.environ}
+    env.update(GIT_TERMINAL_PROMPT='0', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_SYSTEM='/dev/null')
+    launch = ['/usr/bin/sandbox-exec', '-p', network_policy, *argv]
+    if file_limit is not None:
+        launch = [sys.executable, '-c',
+            'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execv(sys.argv[2],sys.argv[2:])',
+            str(file_limit), *launch]
+
     with (workspace / (name + '.stdout')).open('wb') as stdout, (workspace / (name + '.stderr')).open('wb') as stderr:
-        child = subprocess.Popen(['/usr/bin/sandbox-exec', '-p', DENY, *argv], cwd=source,
-            env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+        child = subprocess.Popen(launch, cwd=source, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             while child.poll() is None:
                 peak = max(peak, process_usage(child.pid, known))
                 fs = os.statvfs(workspace)
-                if peak > memory_bytes:
+                disk_bytes = int(command(['/usr/bin/du', '-sk', str(disk_root or workspace)]).split()[0]) * 1024 if disk_limit else 0
+                cached = sum(p.stat().st_size for p in (workspace / 'repository-cache').rglob('*')
+                             if p.is_file() and not p.is_symlink()) if cache_limit else 0
+                if disk_limit is not None and disk_bytes > disk_limit:
+                    reason = 'scoped_total_disk_budget_reached'
+                elif cache_limit is not None and cached > cache_limit:
+                    reason = 'dependency_cache_byte_budget_reached'
+                elif peak > memory_bytes:
                     reason = 'measured_family_plus_simulator_helpers_exceeds_budget'
                 elif fs.f_bavail * fs.f_frsize < 2 * 1024 ** 3:
                     reason = 'disk_reserve_reached'
@@ -345,11 +361,27 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600):
             code = child.wait()
     receipt = {'exit': code, 'stop_reason': reason, 'family_and_helper_rss_peak_bytes': peak,
                'seconds': time.monotonic() - began, 'sampling_is_not_kernel_oom_protection': True,
+               'per_file_kernel_limit_bytes': file_limit, 'scoped_disk_limit_bytes': disk_limit,
                'shared_helper_ownership_not_inferred': True}
     (workspace / (name + '.receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')
     if code != 0 or reason:
         raise ValueError('bounded_phase_failed_read_exact_receipt_no_retry')
     return receipt
+
+
+def xctest_results(source, phase):
+    if phase not in ('ipc', 'primitive'):
+        return {'not_a_selected_xctest_phase': True}
+    target = 'Issue89IPCProbe' if phase == 'ipc' else 'Issue89CharacterizationTests'
+    expected = ['testRealSimulatorXCTestExecutes'] if phase == 'ipc' else re.findall(
+        r'func (test\w+)\(', (HERE / 'LinkedDiscussionRichParagraphLayoutTests.swift').read_text())
+    path = Path(source) / 'bazel-testlogs/submodules/InstantPageUI' / target / 'test.xml'
+    tree = ET.parse(path)
+    cases = list(tree.iter('testcase'))
+    if (not cases or any(any(node.tag in ('failure', 'error', 'skipped') for node in case) for case in cases)
+            or any(not any(name in case.get('name', '') for case in cases) for name in expected)):
+        raise ValueError('actual_expected_xctest_methods_not_verified')
+    return {'target': target, 'methods_verified': expected, 'test_xml_sha256': digest(path)}
 
 
 def execute(workspace, phase):
@@ -381,7 +413,7 @@ for address in [('127.0.0.1',9),('192.0.2.1',443)]:
  else: raise AssertionError('network_allowed')
 print('independent_loopback_and_egress_denied')
 """
-    budget = fresh['memory_bytes'] - 2 * 1024 ** 3
+    budget = min(fresh['memory_bytes'], 7 * 1024 ** 3) - 2 * 1024 ** 3
     if budget <= 0:
         raise ValueError('insufficient_host_headroom')
     deny = bounded_run(['/usr/bin/python3', '-c', probe], source, workspace, 'egress', budget, 30)
@@ -395,10 +427,12 @@ print('independent_loopback_and_egress_denied')
     remaining = 3600 - (time.time() - json.loads(started.read_text())['at'])
     if remaining <= 0:
         raise ValueError('total_one_hour_budget_exhausted_no_retry')
-    result = bounded_run(bazel_command(manifest, phase), source, workspace, phase, budget, remaining)
+    result = bounded_run(bazel_command(manifest, phase), source, workspace, phase, budget, remaining,
+                         disk_root=workspace.parent, disk_limit=8 * 1024 ** 3, file_limit=512 * 1024 ** 2)
+    actual_tests = xctest_results(source, phase)
     conservation_after = conserve_source(manifest)
     return {'phase': phase, 'egress': deny, 'result': result, 'runtime': manifest['runtime'],
-            'conservation_after': conservation_after,
+            'conservation_after': conservation_after, 'actual_tests': actual_tests,
             'conservation': conservation, 'bubble_or_intended_device_accepted': False, 'model_provider_calls_authorized': False}
 
 

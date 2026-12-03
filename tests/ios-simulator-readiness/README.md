@@ -96,7 +96,7 @@ no page/bubble result is inferred from layoutTextItem or this UIScreen IPC probe
 linux checks use a synthetic disposable source fixture and no apple tools:
 
 ```
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null --confcutdir=tests/ios-simulator-readiness -q tests/ios-simulator-readiness/test_driver.py
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -c /dev/null --confcutdir=tests/ios-simulator-readiness -q tests/ios-simulator-readiness/test_driver.py tests/ios-simulator-readiness/test_acquire.py
 ```
 
 future separately reviewed apple invocation (all paths are task-specific; the
@@ -115,3 +115,58 @@ python3 tests/ios-simulator-readiness/driver.py rollback --workspace "$FIXTURE_S
 these commands have **not** been run on apple. no new CI job is authorized by
 this file; actual cache/bootstrap/IPC/disk/time evidence and independent review
 are required. the full issue89 rich/iOS outcome stays open.
+
+
+## exact proposed one-job measurement workflow (not pushed or dispatched)
+
+`.github/workflows/ios-linked-discussion-readiness.yml` is a concrete public-only
+standard xcode-27 push workflow, one job, contents:read, existing pinned checkout
+with credentials disabled, no inherited application secrets/cache/artifact plan,
+60-minute external job timeout. it does not rerun the accepted core job. the
+staged phases are public acquisition (15-minute cap), deny-all/no-fetch unsigned
+analysis, actual simulator IPC with exact XCTest XML method validation, then the
+unchanged primitive only if previous gates pass and the shared budget remains.
+fullsync is deliberately not run by this readiness job: the four-pattern command
+and real 26.5 prerequisite remain intact and unaccepted. no bubble result follows.
+
+`acquire.py` implements the explicit public stage: process-scoped official Bazel
+binary with exact SHA and 96 MiB streaming ceiling; exact public upstream commit;
+audit each nested submodule's HTTPS GitHub transport before initialization;
+exact MODULE/lock pins; existing real resources/runtime inventory; then bounded
+Bazel fetch into this disposable command's own repository cache. its downloader
+config allows only enumerated public dependency hosts and blocks unknown hosts.
+no account/profile, credential helper, login, proxy inheritance, provider/model
+call or global tool/cache install is part of this source. real HOME is unchanged.
+27.x selection uses an actually observed installed runtime, never an assumed
+26.5 installation. missing/empty/incomplete cache is not readiness: the next
+network-denied `--nofetch --lockfile_mode=error` analysis must actually pass.
+
+budget/enforcement proposal, explicit for independent review:
+
+| boundary | proposed mechanism and limit |
+| --- | --- |
+| total elapsed | external job timeout 60 min plus shared execution-start deadline |
+| public acquisition | external step timeout 15 min plus cumulative phase checks |
+| official Bazel transfer | 96 MiB streaming byte ceiling, exact SHA, no retry/fallback |
+| individual child-written file | kernel RLIMIT_FSIZE 512 MiB in a fresh wrapper before exec |
+| archive cache | 3 GiB sampled stop threshold, verified again before leaving acquisition |
+| scoped source/cache/build disk | proposed 8 GiB sampled stop plus 2 GiB free-volume reserve |
+| memory | descendants + simulator helper RSS; stop at min(actual,7 GiB)-2 GiB |
+| parallelism | 2 test/build/Swift/submodule jobs; no persistent Bazel server |
+| tests/network | independent loopback + external deny probes; same deny-all sandbox |
+
+**remaining enforcement gate:** sampled aggregate memory/disk/cache thresholds
+are not kernel aggregate quotas or exact wire accounting. the downloader host
+filter is not a universal sandbox for arbitrary repository-rule subprocesses;
+only immutable reviewed dependency source is enrolled in the public stage.
+this candidate must not be described as satisfying a stronger hard aggregate
+network/memory guarantee. no suitable aggregate macOS control has been proved in
+this source packet. independent review must either accept this explicitly bounded
+measurement policy on the ephemeral standard host, or require a narrower source
+mechanism before any push/job. no source readiness/closure-fit guarantee or
+automatic permission is inferred from this workflow file.
+
+all source tests are synthetic/Linux-only; no bootstrap or simulator call was
+made. exact method-level XCTest XML evidence is mandatory, so an exit-zero run
+with zero, unrelated or skipped tests fails. every source drift/timeout/unknown
+origin/missing cache/resource failure stops without a job rerun or paid upgrade.
