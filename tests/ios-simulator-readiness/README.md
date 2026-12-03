@@ -190,3 +190,29 @@ even if that attempt later fails a precheck. missing/bad/skipped/unchanged stale
 XML or failed conservation cannot leave reusable success. raw diagnostics remain
 separate. this is a local disposable-job receipt protocol, not an actual simulator
 result or a distributed attestation. no original fixtures/tests/assertions change.
+
+
+## pinned relative-submodule correction after actual measurement183
+
+run47009510663 stopped at the literal URL audit before prepare: the immutable
+upstream root declares `../tgcalls.git`, gitlink
+`9437d612ae67620d25ae5cbd96c91ed0f831ed5a`. this is a legitimate Git sibling
+URL, not an owner-account or Telegram fault. analysis/IPC/primitive did not run;
+cleanup success alone was not rollback/conservation acceptance.
+
+acquisition now validates the exact parent HTTPS GitHub repository and HEAD,
+reads declarations from its committed `.gitmodules`, checks working/index
+metadata and the actual `160000 commit` gitlink, and binds nested traversal to
+that resolved origin/revision. sibling `../name` resolution uses Git's repository-
+as-directory semantics in the same owner namespace. unknown traversal forms,
+namespace escapes, SSH, credentials, queries/fragments and other hosts deny.
+explicit pinned absolute HTTPS GitHub declarations retain their prior scope.
+local submodule URL overrides and `insteadOf` effective routes must name the same
+repository; `git ls-remote --get-url` is metadata-only and contacts no remote.
+no upstream URL or global config is rewritten and no downloader origin is added.
+
+tests use disposable repositories and compare the pinned sibling and a nested
+case with actual network-free `git submodule init`. this source correction is
+not a second measurement: no push, job, bootstrap fetch or actual submodule
+initialization is authorized until independent review. phase acceptance and
+all reviewed resource/network controls remain unchanged.

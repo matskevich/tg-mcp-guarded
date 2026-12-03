@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import re
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -22,6 +23,7 @@ HOSTS = ('github.com', 'codeload.github.com', 'release-assets.githubusercontent.
          'storage.googleapis.com', 'static.crates.io', 'static.rust-lang.org')
 MODULE_SHA = '1e9247e4b1ebeb2af5a832de8ee2383058bafaf1eff756bb30cdd18c07cdc8b5'
 LOCK_SHA = '5aa73d0a2453115ac8dd7355e2e8947bea0a004a122b077b9c21afa27af98654'
+ROOT_ORIGIN = 'https://github.com/TelegramMessenger/Telegram-iOS.git'
 GIB = 1024 ** 3
 
 
@@ -62,6 +64,108 @@ def download_bazel(path):
     return count
 
 
+def github_repository(url):
+    if type(url) is not str or any(c.isspace() for c in url) or any(c in url for c in ('%', '\\')):
+        raise ValueError('invalid_public_repository_origin')
+    parsed = urllib.parse.urlsplit(url)
+    parts = parsed.path.removeprefix('/').split('/')
+    if (parsed.scheme != 'https' or parsed.netloc != 'github.com' or parsed.query or parsed.fragment
+            or len(parts) != 2 or not re.fullmatch(r'[A-Za-z0-9-]+', parts[0])
+            or not re.fullmatch(r'[A-Za-z0-9._-]+', parts[1])):
+        raise ValueError('invalid_public_repository_origin')
+    repo = parts[1].removesuffix('.git')
+    if repo in ('', '.', '..'):
+        raise ValueError('invalid_public_repository_origin')
+    return 'https://github.com/' + parts[0] + '/' + repo + '.git'
+
+
+def validate_submodule_path(module_path):
+    if (type(module_path) is not str or not module_path or any(c.isspace() for c in module_path)
+            or any(c in module_path for c in ('%', '\\', ':'))
+            or any(part in ('', '.', '..', '.git') for part in module_path.split('/'))):
+        raise ValueError('submodule_path_escape')
+
+
+def resolve_submodule_url(parent_origin, url, *, expected_origin, parent_revision, module_path, gitlink_revision):
+    parent = github_repository(parent_origin)
+    if parent != github_repository(expected_origin):
+        raise ValueError('submodule_parent_origin_mismatch')
+    if any(type(sha) is not str or not re.fullmatch(r'[0-9a-f]{40}', sha) or sha == '0' * 40
+           for sha in (parent_revision, gitlink_revision)):
+        raise ValueError('submodule_revision_binding_required')
+    validate_submodule_path(module_path)
+    if type(url) is not str:
+        raise ValueError('invalid_submodule_url')
+    if url.startswith('../'):
+        # Git treats the parent repository URL as a directory, unlike urljoin's
+        # file base. Only a pinned sibling-repository declaration is enrolled:
+        # no namespace escape, arbitrary path traversal or implicit host change.
+        if not re.fullmatch(r'\.\./[A-Za-z0-9._-]+', url):
+            raise ValueError('unreviewed_relative_submodule_form')
+        url = parent.rsplit('/', 1)[0] + '/' + url[3:]
+    return github_repository(url)
+
+
+def optional_git(source, args):
+    try:
+        return driver.command(['git', *args], cwd=source).rstrip('\n')
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return None
+        raise
+
+
+def bound_submodules(source, expected_origin, expected_revision):
+    source = Path(source).resolve()
+    actual_origin = driver.command(['git', 'remote', 'get-url', 'origin'], cwd=source).rstrip('\n')
+    if github_repository(actual_origin) != github_repository(expected_origin):
+        raise ValueError('submodule_parent_origin_mismatch')
+    if driver.command(['git', 'rev-parse', 'HEAD'], cwd=source).strip() != expected_revision:
+        raise ValueError('submodule_parent_revision_mismatch')
+    metadata = driver.command(['git', 'ls-tree', '-z', expected_revision, '--', '.gitmodules'], cwd=source)
+    if not metadata:
+        if (source / '.gitmodules').exists():
+            raise ValueError('untracked_submodule_metadata')
+        return []
+    driver.command(['git', 'diff', '--quiet', expected_revision, '--', '.gitmodules'], cwd=source)
+    driver.command(['git', 'diff', '--cached', '--quiet', expected_revision, '--', '.gitmodules'], cwd=source)
+    rows = optional_git(source, ['config', '--blob', expected_revision + ':.gitmodules',
+                                 '--get-regexp', r'^submodule\..*\.path$'])
+    bindings, seen = [], set()
+    for row in (rows or '').splitlines():
+        key = row.split(None, 1)[0]
+        path = driver.command(['git', 'config', '--blob', expected_revision + ':.gitmodules',
+                               '--get', key], cwd=source).rstrip('\n')
+        name = key.removeprefix('submodule.').removesuffix('.path')
+        url = driver.command(['git', 'config', '--blob', expected_revision + ':.gitmodules',
+                              '--get', 'submodule.' + name + '.url'], cwd=source).rstrip('\n')
+        # Validate before passing a path to Git or following a filesystem path.
+        validate_submodule_path(path)
+        if path in seen or source not in (source / path).resolve().parents:
+            raise ValueError('submodule_path_escape_or_duplicate')
+        seen.add(path)
+        entry = driver.command(['git', 'ls-tree', '-z', expected_revision, '--', path], cwd=source)
+        entries = [item for item in entry.split('\0') if item]
+        if len(entries) != 1:
+            raise ValueError('submodule_gitlink_missing')
+        fields, actual_path = entries[0].split('\t', 1)
+        mode, kind, sha = fields.split()
+        if mode != '160000' or kind != 'commit' or actual_path != path:
+            raise ValueError('submodule_gitlink_required')
+        driver.command(['git', 'diff', '--cached', '--quiet', expected_revision, '--', path], cwd=source)
+        resolved = resolve_submodule_url(actual_origin, url, expected_origin=expected_origin,
+            parent_revision=expected_revision, module_path=path, gitlink_revision=sha)
+        override = optional_git(source, ['config', '--local', '--get', 'submodule.' + name + '.url'])
+        if override is not None and github_repository(override) != resolved:
+            raise ValueError('submodule_local_route_mismatch')
+        # --get-url expands insteadOf and exits WITHOUT contacting the remote.
+        effective = driver.command(['git', 'ls-remote', '--get-url', resolved], cwd=source).rstrip('\n')
+        if github_repository(effective) != resolved:
+            raise ValueError('submodule_effective_route_mismatch')
+        bindings.append({'path': path, 'origin': resolved, 'revision': sha})
+    return bindings
+
+
 def audit_source(source):
     if driver.command(['git', 'rev-parse', 'HEAD'], cwd=source).strip() != driver.UPSTREAM:
         raise ValueError('public_source_pin_mismatch')
@@ -73,14 +177,9 @@ def audit_source(source):
     for url in urls:
         if 'github.com/' in url and not url.endswith('.git'):
             check_url(url)
-    gitmodules = source / '.gitmodules'
-    if gitmodules.exists():
-        result = driver.command(['git', 'config', '--file', '.gitmodules', '--get-regexp', r'^submodule\..*\.url$'], cwd=source)
-        for row in result.splitlines():
-            url = row.split(None, 1)[1]
-            if not url.startswith('https://github.com/'):
-                raise ValueError('unreviewed_submodule_transport_no_auth_fallback')
-    return {'module_sha256': MODULE_SHA, 'lock_sha256': LOCK_SHA, 'root_public_urls': len(urls)}
+    bindings = bound_submodules(source, ROOT_ORIGIN, driver.UPSTREAM)
+    return {'module_sha256': MODULE_SHA, 'lock_sha256': LOCK_SHA, 'root_public_urls': len(urls),
+            'bound_submodules': len(bindings)}
 
 
 def downloader_policy():
@@ -112,7 +211,7 @@ def run(root, version):
     # Public exact commit only. No auth helper/global config or implicit new branch.
     commands = [
         ['git', '-c', 'credential.helper=', 'clone', '--filter=blob:none', '--no-checkout',
-         'https://github.com/TelegramMessenger/Telegram-iOS.git', str(source)],
+         ROOT_ORIGIN, str(source)],
         ['git', '-C', str(source), '-c', 'credential.helper=', 'fetch', '--depth=1', 'origin', driver.UPSTREAM],
         ['git', '-C', str(source), '-c', 'credential.helper=', 'checkout', '--detach', driver.UPSTREAM],
     ]
@@ -124,31 +223,27 @@ def run(root, version):
                            network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2)
     audit = audit_source(source)
     # Audit each nested transport BEFORE its first network use; no SSH/auth fallback.
-    pending, visited = [source], set()
+    pending, visited = [(source, ROOT_ORIGIN, driver.UPSTREAM)], set()
     while pending:
-        item = pending.pop()
+        item, expected_origin, expected_revision = pending.pop()
         if item in visited:
             continue
         visited.add(item)
         if len(visited) > 256 or len(item.relative_to(source).parts) > 16:
             raise ValueError('public_submodule_scope_budget')
-        modules = item / '.gitmodules'
-        if not modules.exists():
+        bindings = bound_submodules(item, expected_origin, expected_revision)
+        if not bindings:
             continue
-        urls = driver.command(['git', 'config', '--file', '.gitmodules', '--get-regexp', r'^submodule\..*\.url$'], cwd=item)
-        if any(not row.split(None, 1)[1].startswith('https://github.com/') for row in urls.splitlines()):
-            raise ValueError('unreviewed_nested_submodule_transport')
         remaining = 900 - (time.time() - began)
         if remaining <= 0:
             raise ValueError('public_acquisition_deadline')
         driver.bounded_run(['git', '-c', 'credential.helper=', 'submodule', 'update', '--init', '--jobs', '2'],
             item, root, 'public-submodules-' + str(len(visited)), memory, remaining, network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2)
-        paths = driver.command(['git', 'config', '--file', '.gitmodules', '--get-regexp', r'^submodule\..*\.path$'], cwd=item)
-        for row in paths.splitlines():
-            child = (item / row.split(None, 1)[1]).resolve()
+        for binding in bindings:
+            child = (item / binding['path']).resolve()
             if source not in child.parents:
                 raise ValueError('public_submodule_path_escape')
-            pending.append(child)
+            pending.append((child, binding['origin'], binding['revision']))
     observed = driver.inspect(bazel, source)
     if version == 'installed-27':
         versions = sorted({r['version'] for r in observed['runtimes'] if r.get('isAvailable') is True
