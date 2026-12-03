@@ -51,26 +51,30 @@ def test_two_actual_verified_absences_complete_local_ledgers(tmp_path, monkeypat
 
 def test_discarded_subtree_never_leaves_old_inode_contributions(tmp_path, monkeypatch):
     root = branches(tmp_path)
-    # Force the old victim to be observed first; invalidate its parent membership
-    # at final fstat. The whole local contribution must be discarded.
-    old_inode = (root / 'a/victim').stat().st_ino
-    native = driver.os.fstat
+    native_stat, native_scan = driver.os.stat, driver.os.scandir
     target = (root / 'a').stat().st_ino
-    calls = []
-    def change(fd):
-        result = native(fd)
-        if result.st_ino == target:
-            calls.append(1)
-            if len(calls) == 4:
-                (root / 'a/victim').unlink()
-                return native(fd)
-        return result
-    monkeypatch.setattr(driver.os, 'fstat', change)
-    with driver.ScopedDiskSampler(root) as sampler:
-        value = sampler.sample()
-    assert not (root / 'a/victim').exists() and old_inode > 0
-    assert value['bytes'] == driver.disk_usage(root)
-    assert value['local_subtree_rescans'] >= 1
+    fired = []
+    class Ordered:
+        def __init__(self, fd):
+            with native_scan(fd) as items: self.items = sorted(items, key=lambda x: x.name)
+        def __enter__(self): return iter(self.items)
+        def __exit__(self, *args): pass
+    def change(name, *args, **kwargs):
+        fd = kwargs.get('dir_fd')
+        if name == 'victim' and fd is not None and os.fstat(fd).st_ino == target and not fired:
+            # stable was already accounted. Invalidating victim lookup must
+            # discard that contribution too, not silently skip a failed entry.
+            fired.append(True)
+            (root / 'a/stable').unlink(); (root / 'a/victim').unlink()
+        return native_stat(name, *args, **kwargs)
+    monkeypatch.setattr(driver.os, 'stat', change)
+    monkeypatch.setattr(driver.os, 'supports_dir_fd', driver.os.supports_dir_fd | {change})
+    monkeypatch.setattr(driver.os, 'scandir', Ordered)
+    monkeypatch.setattr(driver.os, 'supports_fd', driver.os.supports_fd | {Ordered})
+    with driver.ScopedDiskSampler(root) as sampler: value = sampler.sample()
+    assert fired and value['bytes'] == driver.disk_usage(root)
+    assert value['local_subtree_rescans'] == 1 and value['verified_churn']['verified_absence'] == 1
+    assert value['unique_nodes_in_completed_pass'] == 5
 
 
 def test_hardlinks_across_completed_subtrees_count_once(tmp_path):
@@ -136,7 +140,7 @@ def test_complete_local_sample_never_reuses_previous_sample(tmp_path, monkeypatc
         assert sampler.last is previous
 
 
-def test_creation_during_current_directory_enumeration_is_included_after_local_retry(tmp_path, monkeypatch):
+def test_creation_during_enumeration_is_observed_not_forced_stable_membership(tmp_path, monkeypatch):
     root = branches(tmp_path)
     native = driver.os.stat
     fired = []
@@ -149,8 +153,13 @@ def test_creation_during_current_directory_enumeration_is_included_after_local_r
         return native(name, *args, **kwargs)
     monkeypatch.setattr(driver.os, 'stat', create)
     monkeypatch.setattr(driver.os, 'supports_dir_fd', driver.os.supports_dir_fd | {create})
-    with driver.ScopedDiskSampler(root) as sampler: value = sampler.sample()
-    assert fired and value['bytes'] == driver.disk_usage(root) and value['local_subtree_rescans'] >= 1
+    with driver.ScopedDiskSampler(root) as sampler:
+        value = sampler.sample()
+        next_sample = sampler.sample()
+    assert fired and next_sample['bytes'] == driver.disk_usage(root)
+    assert value['metadata_observations']['directory_membership'] >= 1
+    assert value['local_subtree_rescans'] == 0
+    assert value['global_instant_or_window_upper_bound'] is False
 
 
 def test_duplicate_directory_or_inode_generation_ambiguity_fails_closed(tmp_path):
@@ -238,7 +247,7 @@ def test_creation_after_completed_subtree_visit_is_next_sample_boundary(tmp_path
         second = sampler.sample()
     assert fired and first['bytes'] < second['bytes'] == driver.disk_usage(root)
     assert first['global_instant_or_window_upper_bound'] is False
-    assert first['membership_window'] == 'each_directory_complete_stable_visit'
+    assert first['membership_window'] == 'complete_observational_enumerations_not_stable_membership'
 
 
 def test_ancestor_reentry_does_not_renew_identity_rescan_budget(tmp_path, monkeypatch):

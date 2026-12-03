@@ -458,7 +458,10 @@ Public acquisition keeps its own explicit permit. All resource, graph, network,
 source conservation and code-only rollback controls remain unchanged. No Apple
 execution or historical UI208 IPC3 cause is established by these source fixtures.
 
-## local inventory sampled-window candidate (source217)
+## local inventory sampled-window candidate (source217, historical v2)
+
+source220 below supersedes stable-metadata rejection with the original
+observational sampled policy; this section retains the reviewed v2 evidence.
 
 Source only; no new run, publication or Darwin-fit claim. UI214 stopped honestly
 at `disk_walk/volatility_bound`: two independently verified absences exhausted
@@ -517,3 +520,48 @@ source packet. Fixtures cover hardlinks/sparse/symlinks, parent replacement,
 creation boundaries, changed inode generations, unknown faults, root changes,
 shared limits and code-only cold rollback. These are source/controlled proofs,
 not Apple/IPC/XCTest/fullbubble/device or historical-cause acceptance.
+
+## observational sampled-policy reconciliation (source220)
+
+Original6b/v1 treated a valid observed directory-metadata change as volatility,
+not missing identity or failure. Reviewed621b/v2 introduced mandatory stable
+directory/child signatures: controlled ordinary creation after enumeration can
+exhaust two visits. UI219's exact callsite/names were not exported; that fixture
+is a policy counterexample, not historical attribution.
+
+V3 retains complete **observational enumerations**, not stable membership. Valid
+metadata change of an identity-bound directory is counted; creation after its
+enumeration may enter the next fresh sample under the original policy. Holding
+the child directory FD **through** the final parent-name/binding confirmation
+prevents closing the inode pin before that comparison. Child metadata can evolve
+while its inode stays alive: this is not evidence that the inode was reused.
+The child-root contribution uses max observed allocated blocks and is updated
+before merging, without dropping descendants. Root/parent identity replacement,
+unknown IO/permission/ambiguous absence and incompatible inode generations still
+require a complete local rescan or fail closed, using the same single per-identity
+rescan allowance in shared30s/1M/depth64. No extra global scans or error ignores.
+
+Regular entries retain max before/after observed blocks, hardlinks count once,
+and ctime/type conflict across merged aliases remains generation-ambiguous.
+Duplicate directory identities still fail. No partial ledger from a failed
+lookup enters the total; no prior sample/unknown zero is used. Sampled metadata
+fingerprints are not a transactional filesystem version or global upper bound.
+The result labels `complete_observational_enumerations_not_stable_membership`
+and `global_instant_or_window_upper_bound: false`; it never calls nonstable
+membership stable. Stronger snapshot/quiescence/quota semantics are not installed.
+
+Only fixed counters distinguish known `directory_membership`, `child_metadata`,
+`file_metadata` observations and churn origins `entry_absence`,
+`entry_replacement`, `parent_binding`, `inode_generation` (or an unspecified
+internal fixture). No field values, names/paths, exception text or broader log
+read/export permission are added. All existing physical/resource/network/Lean/
+archive/graph/assertion/XML/conservation/rollback controls remain unchanged.
+
+The 1 MiB invalid-XML fixture stays byte-for-byte unchanged. Four explicit compact
+pytest IDs avoid oversized automatic IDs becoming `PYTEST_CURRENT_TEST` and
+E2BIG at a small Git invocation under pytest7.4.3. No subprocess environment is
+stripped as a fix. Tests check payload bytes, bounded IDs and a real Git child
+under the actual current-test environment. Existing pytest7.4.3/Python3.12.3 and
+pytest9.2.0 profiles are available locally; Python3.11.18 coverage remains a
+separate gap unless actually run. No dependency/interpreter download/new venv,
+CI rewrite, source publication or next measurement is authorized by this packet.

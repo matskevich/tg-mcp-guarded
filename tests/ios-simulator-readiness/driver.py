@@ -429,7 +429,11 @@ def process_usage(root_pid, known):
 
 
 class _DiskChurn(Exception):
-    def __init__(self, kind): self.kind = kind
+    def __init__(self, kind, origin='unspecified'):
+        if origin not in {'unspecified', 'entry_absence', 'entry_replacement',
+                          'parent_binding', 'inode_generation'}:
+            raise ValueError('unknown_disk_churn_origin')
+        self.kind, self.origin = kind, origin
 
 
 class ScopedDiskSampler:
@@ -496,11 +500,11 @@ class ScopedDiskSampler:
             self.check_root()
             try: current = self.validate(os.stat(name, dir_fd=parent, follow_symlinks=False))
             except FileNotFoundError as second:
-                if second.errno == errno.ENOENT: raise _DiskChurn('verified_absence') from None
+                if second.errno == errno.ENOENT: raise _DiskChurn('verified_absence', 'entry_absence') from None
                 raise ObservationUnavailable('disk_stat', second) from None
             except OSError as error: raise ObservationUnavailable('disk_stat', error) from None
             if expected_inode is not None and current.st_ino != expected_inode:
-                raise _DiskChurn('verified_replacement') from None
+                raise _DiskChurn('verified_replacement', 'entry_replacement') from None
             # A bare ENOENT followed by the same inode isn't proof of churn.
             raise ObservationUnavailable('disk_stat', first, code='ambiguous_absence') from None
         except OSError as error: raise ObservationUnavailable('disk_stat', error) from None
@@ -523,14 +527,14 @@ class ScopedDiskSampler:
         if previous is not None:
             # Never mistake inode reuse/changed hardlinks for equal identities.
             if previous[1:] != record[1:]:
-                raise _DiskChurn('verified_metadata_change')
+                raise _DiskChurn('verified_metadata_change', 'inode_generation')
             if record[2] == stat.S_IFDIR:
                 raise ObservationUnavailable('disk_walk', code='unsupported_type')
             record = max(previous[0], record[0]), record[1], record[2]
         ledger[key] = record
 
     def walk_once(self, fd, depth):
-        """One whole local inventory; no contribution escapes an aborted visit."""
+        """Complete observational enumeration, not stable namespace membership."""
         before = self.validate(os.fstat(fd))
         ledger = {}
         try:
@@ -541,37 +545,52 @@ class ScopedDiskSampler:
                     if not name or name in ('.', '..') or '/' in name:
                         raise ObservationUnavailable('disk_walk', code='invalid_data')
                     first = self.entry(fd, name, item.inode())
-                    child_ledger, child_value = None, None
-                    if stat.S_ISDIR(first.st_mode):
-                        try: child = os.open(name, self.flags, dir_fd=fd)
-                        except OSError as error:
-                            if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
-                                current = self.entry(fd, name, first.st_ino)
-                                if self.identity(current) != self.identity(first):
-                                    raise _DiskChurn('verified_replacement') from None
-                            raise ObservationUnavailable('disk_walk', error) from None
-                        try:
+                    child = None
+                    try:
+                        if stat.S_ISDIR(first.st_mode):
+                            try: child = os.open(name, self.flags, dir_fd=fd)
+                            except OSError as error:
+                                if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                                    current = self.entry(fd, name, first.st_ino)
+                                    if self.identity(current) != self.identity(first):
+                                        raise _DiskChurn('verified_replacement', 'entry_replacement') from None
+                                raise ObservationUnavailable('disk_walk', error) from None
                             if self.identity(os.fstat(child)) != self.identity(first):
-                                raise _DiskChurn('verified_replacement')
+                                raise _DiskChurn('verified_replacement', 'parent_binding')
                             child_ledger, child_value = self.walk(child, depth + 1)
-                        finally: os.close(child)
-                    last = self.entry(fd, name, first.st_ino)
-                    if self.identity(first) != self.identity(last):
-                        raise _DiskChurn('verified_replacement')
-                    if self.signature(first) != self.signature(last): self.volatile += 1
-                    if child_ledger is not None:
-                        # Reconfirm the descriptor result is still this named child.
-                        if self.signature(child_value) != self.signature(last):
-                            raise _DiskChurn('verified_metadata_change')
-                        for key, record in child_ledger.items(): self.merge(ledger, key, record)
-                    else:
-                        # Conservative before/after envelope, never a partial sum.
-                        self.account(ledger, last, blocks=max(first.st_blocks, last.st_blocks) * 512)
+                            # Keep this inode alive until its named parent binding
+                            # is confirmed. Metadata change of this held inode is
+                            # an observation, not evidence of inode reuse.
+                            last = self.entry(fd, name, first.st_ino)
+                            held = self.validate(os.fstat(child))
+                            if (self.identity(last) != self.identity(held)
+                                    or self.identity(held) != self.identity(first)):
+                                raise _DiskChurn('verified_replacement', 'parent_binding')
+                            if (self.signature(child_value) != self.signature(held)
+                                    or self.signature(held) != self.signature(last)):
+                                self.volatile += 1; self.metadata_observations['child_metadata'] += 1
+                            key = held.st_dev, held.st_ino
+                            previous = child_ledger[key]
+                            child_ledger[key] = (max(previous[0], held.st_blocks * 512, last.st_blocks * 512),
+                                                 held.st_ctime_ns, stat.S_IFDIR)
+                            for key, record in child_ledger.items(): self.merge(ledger, key, record)
+                        else:
+                            last = self.entry(fd, name, first.st_ino)
+                            if self.identity(first) != self.identity(last):
+                                raise _DiskChurn('verified_replacement', 'entry_replacement')
+                            if self.signature(first) != self.signature(last):
+                                self.volatile += 1; self.metadata_observations['file_metadata'] += 1
+                            self.account(ledger, last, blocks=max(first.st_blocks, last.st_blocks) * 512)
+                    finally:
+                        if child is not None: os.close(child)
             after = self.validate(os.fstat(fd))
+            if self.identity(before) != self.identity(after):
+                raise _DiskChurn('verified_replacement', 'parent_binding')
             if self.signature(before) != self.signature(after):
-                self.volatile += 1
-                raise _DiskChurn('verified_metadata_change')
-            self.account(ledger, after)
+                self.volatile += 1; self.metadata_observations['directory_membership'] += 1
+            # Known valid metadata; original sampled policy allows creations
+            # after this enumeration to enter the NEXT fresh observation.
+            self.account(ledger, after, blocks=max(before.st_blocks, after.st_blocks) * 512)
             return ledger, after
         except OSError as error: raise ObservationUnavailable('disk_walk', error) from None
 
@@ -594,6 +613,7 @@ class ScopedDiskSampler:
                     return result
                 except _DiskChurn as changed:
                     self.churn[changed.kind] += 1
+                    self.churn_origins[changed.origin] += 1
                     self.check_root(); self.check_bound(depth)
                     if attempt == 2 or key in self.retry_used:
                         raise ObservationUnavailable('disk_walk', code='volatility_bound') from None
@@ -608,6 +628,8 @@ class ScopedDiskSampler:
         self.directory_visits, self.local_rescans, self.root_passes = 0, 0, 0
         self.active_directories = set()
         self.retry_used = set()
+        self.churn_origins = {k: 0 for k in ('unspecified', 'entry_absence', 'entry_replacement', 'parent_binding', 'inode_generation')}
+        self.metadata_observations = {k: 0 for k in ('directory_membership', 'child_metadata', 'file_metadata')}
         self.churn = {'verified_absence': 0, 'verified_replacement': 0, 'verified_metadata_change': 0}
         try:
             self.check_root(); self.check_bound()
@@ -615,12 +637,13 @@ class ScopedDiskSampler:
             self.check_root(); self.check_bound()
             total = sum(value[0] for value in ledger.values())
             self.check_bound()
-            self.last = {'method': 'pinned_fd_local_inventory_v2', 'bytes': ((total + 1023) // 1024) * 1024,
+            self.last = {'method': 'pinned_fd_observational_inventory_v3', 'bytes': ((total + 1023) // 1024) * 1024,
                          'passes': self.root_passes, 'entries_visited_total': self.visited,
                          'unique_nodes_in_completed_pass': len(ledger), 'verified_churn': self.churn.copy(),
                          'local_subtree_rescans': self.local_rescans, 'directory_visits': self.directory_visits,
                          'rescan_budget': 'one_verified_churn_rescan_per_directory_identity_per_sample',
-                         'ledger_complete': True, 'membership_window': 'each_directory_complete_stable_visit',
+                         'ledger_complete': True, 'membership_window': 'complete_observational_enumerations_not_stable_membership',
+                         'churn_origins': self.churn_origins.copy(), 'metadata_observations': self.metadata_observations.copy(),
                          'global_instant_or_window_upper_bound': False,
                          'entry_envelope': 'max_before_after_blocks_within_completed_local_visit',
                          'metadata_changes_observed': self.volatile, 'seconds': time.monotonic() - began,
@@ -630,6 +653,8 @@ class ScopedDiskSampler:
         except ObservationUnavailable as error:
             error.detail['disk_sampling'] = {'entries_visited_total': self.visited, 'verified_churn': self.churn.copy(),
                                              'local_subtree_rescans': self.local_rescans,
+                                             'churn_origins': self.churn_origins.copy(),
+                                             'metadata_observations': self.metadata_observations.copy(),
                                              'seconds': time.monotonic() - began, 'partial_total_accepted': False}
             raise
 

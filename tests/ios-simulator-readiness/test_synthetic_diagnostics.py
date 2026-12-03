@@ -73,7 +73,8 @@ def test_exact_launch_required_before_child(scope, change):
 
 @pytest.mark.parametrize('payload,reason', [(b'<broken', 'xml_unreadable_or_invalid'),
     (b'<!DOCTYPE x [<!ENTITY x "secret">]><testsuite/>', 'xml_unreadable_or_invalid'),
-    (b'\xff\xfe<\x00', 'xml_unreadable_or_invalid'), (b'x' * (1024**2+1), 'xml_unreadable_or_invalid')])
+    (b'\xff\xfe<\x00', 'xml_unreadable_or_invalid'), (b'x' * (1024**2+1), 'xml_unreadable_or_invalid')],
+    ids=['broken-xml', 'entity-xml', 'nonutf8-xml', 'oversize-1mib'])
 def test_corrupt_or_unbounded_xml_is_unknown_not_pass(scope, payload, reason):
     xml_file(scope, payload)
     value = driver.synthetic_xml_diagnostic(scope)
