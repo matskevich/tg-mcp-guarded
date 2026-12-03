@@ -231,3 +231,45 @@ network, source-conservation and accepted-phase gates remain unchanged.
 
 The terminal public-submodules-1 exit from run47014417046 has no exported stderr;
 its cause remains unknown. New diagnostics cannot recover that ephemeral output.
+
+### exact gitlink depth-one acquisition candidate (source only)
+
+The existing unqualified `submodule update --init` fetched default-branch/history
+before reaching the pinned child. The reviewed alternative registers each audited
+binding locally, initializes a fresh child repo, and fetches **only its exact
+40-hex parent gitlink** with `--depth=1 --no-tags --no-recurse-submodules`, then
+checks out and verifies that SHA/count1/clean tracked contents. Nested repositories
+still pass the existing origin/revision/relative-URL/gitlink audit BEFORE fetching.
+Existing/nonempty/symlink/uncertain checkouts are refused, never reset or retried.
+No remote-HEAD fallback, unshallow, alternate pin, partial-clone filter or lazy blob
+fetch is used. All blobs/assets/licenses of every pinned tree remain present;
+no submodule/target/test/model file is removed. A pin that the server refuses or a
+required large blob still stops under the original limits, without fallback.
+
+This is a history-scope change, not a proof of hosted pack size or UI readiness.
+Source metadata for pinned tinyasr58acbfdfd73e31523f4d9ec80b9aae3c0e582f49
+reports39 blobs,263706009 logical bytes and largest34192850bytes. This does not
+measure a Git pack, wire bytes, historical run187's failing file or another child.
+The current snapshot fits logically below512MiB; actual acquisition must still be
+measured under the SAME limit. No file/quota/reserve/time/network widening is made.
+
+Pinned4334 `third-party/tinyasr/BUILD` references the C/Rust sources and lists model
+assets for host tests; that observation is NOT authority to remove models or claim
+they are absent from the full transitive UI graph. `InstantPageUITestsLib` retains
+its entire real production dependency graph and TelegramCore, and MODULE retains
+all four local rules overrides. This candidate keeps all source snapshots instead
+of approximating a reduced dependency closure. History/tag-dependent generation,
+if any, remains an explicit future analysis/build gate; it is not stubbed.
+
+Git contract: [fetch full-hex refspec/depth/no-tags](https://git-scm.com/docs/git-fetch/2.43.0).
+Offline fixtures run real Git2.43 init/fetch (no clone/network): old all-history
+fetch fails an isolated128KiB file limit, while fetching an older exact pin with
+its complete required tree passes; full-history vs shallow tracked snapshots match.
+A genuinely large required snapshot fails the same guard and remains unreconciled.
+Nested bindings, foreign bytes, wrong routes/pins and source conservation are tested.
+The fixture cap is a controlled counterexample, not a production policy proposal.
+
+Existing60min job/900s acquisition,512MiB per-file kernel guard, sampled family/
+disk/cache bounds, public failure diagnostics, outer deny-all/nofetch analysis and
+fresh-XCTest accepted-phase guards remain. No push/job/download is authorized by
+this source candidate; another independent review is required before measurement.

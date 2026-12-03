@@ -166,6 +166,45 @@ def bound_submodules(source, expected_origin, expected_revision):
     return bindings
 
 
+def exact_gitlink_plan(source, binding):
+    """Fresh complete pinned snapshot, not remote HEAD/history or lazy blobs."""
+    if type(binding) is not dict or set(binding) != {'path', 'origin', 'revision'}:
+        raise ValueError('exact_gitlink_binding_required')
+    validate_submodule_path(binding['path'])
+    origin = github_repository(binding['origin'])
+    revision = binding['revision']
+    if type(revision) is not str or not re.fullmatch(r'[0-9a-f]{40}', revision) or revision == '0' * 40:
+        raise ValueError('exact_gitlink_revision_required')
+    parent = Path(source).resolve(strict=True)
+    child = parent / binding['path']
+    if parent not in child.resolve().parents or any(
+            part.is_symlink() for part in [child, *child.parents] if part != parent and parent in part.parents):
+        raise ValueError('submodule_path_escape')
+    if child.exists() and (not child.is_dir() or any(child.iterdir())):
+        raise ValueError('existing_gitlink_checkout_requires_reconciliation')
+    # Registration is local metadata only; routing/pins were audited beforehand.
+    # The explicit SHA fetch does not first download the remote default branch.
+    return child, [
+        ['git', '-C', str(parent), 'submodule', 'init', '--', binding['path']],
+        ['git', 'init', '--template=', '--', str(child)],
+        ['git', '-C', str(child), 'remote', 'add', 'origin', origin],
+        ['git', '-C', str(child), '-c', 'credential.helper=', '-c', 'core.hooksPath=/dev/null',
+         '-c', 'pack.threads=2', '-c', 'index.threads=2', 'fetch', '--depth=1', '--no-tags', '--no-recurse-submodules', 'origin', revision],
+        ['git', '-C', str(child), '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false',
+         'checkout', '--detach', revision],
+    ]
+
+
+def verify_exact_gitlink(child, binding):
+    if (driver.command(['git', 'rev-parse', 'HEAD'], cwd=child).strip() != binding['revision']
+            or driver.command(['git', 'rev-list', '--count', 'HEAD'], cwd=child).strip() != '1'
+            or github_repository(driver.command(['git', 'remote', 'get-url', 'origin'], cwd=child).strip())
+                != github_repository(binding['origin'])):
+        raise ValueError('exact_gitlink_checkout_not_verified')
+    driver.command(['git', 'diff', '--quiet', binding['revision'], '--'], cwd=child)
+    driver.command(['git', 'diff', '--cached', '--quiet', binding['revision'], '--'], cwd=child)
+
+
 def audit_source(source):
     if driver.command(['git', 'rev-parse', 'HEAD'], cwd=source).strip() != driver.UPSTREAM:
         raise ValueError('public_source_pin_mismatch')
@@ -224,6 +263,7 @@ def run(root, version):
     audit = audit_source(source)
     # Audit each nested transport BEFORE its first network use; no SSH/auth fallback.
     pending, visited = [(source, ROOT_ORIGIN, driver.UPSTREAM)], set()
+    command_number = 0
     while pending:
         item, expected_origin, expected_revision = pending.pop()
         if item in visited:
@@ -234,15 +274,22 @@ def run(root, version):
         bindings = bound_submodules(item, expected_origin, expected_revision)
         if not bindings:
             continue
-        remaining = 900 - (time.time() - began)
-        if remaining <= 0:
-            raise ValueError('public_acquisition_deadline')
-        driver.bounded_run(['git', '-c', 'credential.helper=', 'submodule', 'update', '--init', '--jobs', '2'],
-            item, root, 'public-submodules-' + str(len(visited)), memory, remaining, network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB, file_limit=512 * 1024 ** 2, public_acquisition_diagnostics=True)
         for binding in bindings:
-            child = (item / binding['path']).resolve()
-            if source not in child.parents:
-                raise ValueError('public_submodule_path_escape')
+            child, commands = exact_gitlink_plan(item, binding)
+            metadata = {'mode': 'exact_gitlink_depth1_complete_tree', **binding, 'checkout_verified': False}
+            context_path = root / ('gitlink-' + str(command_number + 1) + '.receipt.json')
+            context_path.write_text(json.dumps(metadata, sort_keys=True) + '\n')
+            for argv in commands:
+                remaining = 900 - (time.time() - began)
+                if remaining <= 0:
+                    raise ValueError('public_acquisition_deadline')
+                command_number += 1
+                driver.bounded_run(argv, root, root, 'public-submodules-' + str(command_number), memory,
+                    remaining, network_policy=FETCH_POLICY, disk_root=root, disk_limit=8 * GIB,
+                    file_limit=512 * 1024 ** 2, public_acquisition_diagnostics=True)
+            verify_exact_gitlink(child, binding)
+            metadata['checkout_verified'] = True
+            context_path.write_text(json.dumps(metadata, sort_keys=True) + '\n')
             pending.append((child, binding['origin'], binding['revision']))
     observed = driver.inspect(bazel, source)
     if version == 'installed-27':
