@@ -359,3 +359,58 @@ the original memory/disk/cache/reserve/time stop conditions. bounded synthetic
 pipe/parse/disappearance and owned-process stop fixtures cover only this source
 contract; a new Apple measurement requires separate independent review. IPC/XML,
 primitive, fullsync26.5, full bubble and intended iOS outcome remain open.
+
+
+## fresh sampled-disk candidate (source207)
+
+actual205 established fixed `du` exit1/missing-entry, not the specific vanished
+path, root-vs-descendant or historical race cause. this candidate changes the
+enrolled scoped-disk mechanism; fixed `du` remains only a compatibility/comparison
+helper in source fixtures. no active phase falls back to it after a failed sample.
+
+one directory descriptor pins the existing own scoped root for the whole owned
+phase. root type/device/inode/owner and current pathname binding are rechecked;
+root replacement, absence, permission ambiguity or unavailable descriptor APIs
+stop. descriptor-relative nofollow stat/open traverses within that device. directory
+FDs are closed, aren't inherited by children and have a 64-level observation bound.
+no payload is opened: symlinks count only their own allocation; FIFO/socket/device
+nodes count their metadata allocation without opening them. unknown types, cross
+mount/device boundaries or missing allocation fields stop rather than omit nodes.
+
+accounting uses unique device/inode `st_blocks * 512`, including directories and
+symlink nodes, rounded up to KiB like the previous `du -sk`; hard links count once.
+logical sparse size is not substituted for allocation. sources:
+[Python stat/scandir contracts](https://docs.python.org/3/library/os.html) and
+[Apple du defaults/block/hard-link contract](https://github.com/apple-oss-distributions/file_cmds/blob/main/du/du.1).
+this does not measure unique APFS shared extents or enforce a kernel aggregate quota.
+
+on a listed descendant's ENOENT, an independent descriptor-relative read must
+confirm absence (or prove an inode replacement). a bare ENOENT followed by the
+same inode is ambiguous and stops. only verified descendant churn discards the
+ENTIRE partial pass and permits one fresh traversal. both passes share the same
+30-second / one-million-entry bound, never reusing partial totals or old successful
+values. repeated churn, cardinality/depth/time bounds, permission and I/O errors
+stop. a disappearing/replaced root is never rebound or resampled. known invalid
+root binding also suppresses receipt writes into a replacement pathname; a bounded
+fixed-vocabulary JSON diagnostic is emitted to the existing stdout instead.
+this is a known-binding check, not an atomic filesystem transaction guarantee.
+
+successful samples report passes, verified churn counts, metadata changes, node
+count, elapsed window and root-binding verification without names/paths. regular
+sizes can change during the window; the last observed allocation is used. directory
+metadata changes are explicit diagnostics, not a fictional atomic snapshot. a file
+created after that directory's enumeration may enter the NEXT fresh sample; the
+original periodic sampled threshold contract remains, not an instantaneous upper
+bound. no value is borrowed from a prior sample on failure. a receipt may retain
+latest-completed-sample history but labels whether the current iteration completed.
+
+controlled small filesystem delete/create/rename/replacement tests exercise real
+mutations at deterministic read boundaries, plus missing/root/symlink/permission/I/O
+and genuine configured-threshold stop cases. private Linux native comparison uses
+an installed-compiler test-only syscall barrier bound to one disposable root inode:
+real du sees owned file removal and exits1; the FD observer discards that partial
+pass and completes a fresh exact-current sample with installed-du parity. this is
+not evidence of historical205/203 cause, Apple/APFS acceptance or an authorization
+to retry any job. all original memory/cache/statvfs/kernel-file/network/Lean/phase
+XML/sourceconservation/rollback/deadline limits remain. no source push, job, real
+archive/toolchain acquisition or runtime installation belongs to source207.

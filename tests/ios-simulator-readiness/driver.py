@@ -6,6 +6,8 @@ reviewed; this source entrypoint does not grant API/account/provider access.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -329,11 +331,12 @@ class ObservationUnavailable(ValueError):
     """Fixed vocabulary only: never retain exception text/argv/paths/output."""
     def __init__(self, stage, error=None, *, code='unavailable', command_id=None, outputs=None):
         if stage not in {'ps_capture', 'ps_parse', 'statvfs', 'du_capture', 'du_parse',
-                         'cache_prepare', 'cache_scan', 'cache_stat'}:
+                         'cache_prepare', 'cache_scan', 'cache_stat', 'disk_root', 'disk_walk', 'disk_stat'}:
             raise ValueError('unknown_resource_stage')
         if code not in {'unavailable', 'timeout', 'output_bound', 'missing_entry', 'permission_denied',
                         'not_permitted', 'io_error', 'no_space', 'command_failed', 'root_not_observed',
-                        'invalid_data', 'observation_bound', 'unsupported_type'}:
+                        'invalid_data', 'observation_bound', 'unsupported_type', 'root_changed', 'cross_device',
+                        'permission_changed', 'ambiguous_absence', 'volatility_bound'}:
             raise ValueError('unknown_resource_failure_code')
         classes = {'OSError', 'FileNotFoundError', 'PermissionError', 'ValueError',
                    'UnicodeDecodeError', 'TimeoutExpired', 'CalledProcessError', 'FileExistsError',
@@ -424,7 +427,163 @@ def process_usage(root_pid, known):
     return sum(processes[pid][1] * 1024 for pid in (known | helpers) & processes.keys())
 
 
-def disk_usage(root):
+class _DiskChurn(Exception):
+    def __init__(self, kind): self.kind = kind
+
+
+class ScopedDiskSampler:
+    """Fresh allocated-block samples of one pinned own root, not atomic quotas."""
+    MAX_ENTRIES, MAX_DEPTH = 1000000, 64
+
+    def __init__(self, root):
+        self.root, self.fd, self.last = Path(root).absolute(), None, None
+        self.flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+        if not (hasattr(os, 'O_DIRECTORY') and hasattr(os, 'O_NOFOLLOW')
+                and os.scandir in os.supports_fd and os.stat in os.supports_dir_fd
+                and os.open in os.supports_dir_fd):
+            raise ObservationUnavailable('disk_root', code='unsupported_type')
+        try:
+            self.fd = os.open(self.root, self.flags)
+            value = os.fstat(self.fd)
+            self.pin = self.identity(value)
+            if not stat.S_ISDIR(value.st_mode) or value.st_uid != os.geteuid():
+                raise ObservationUnavailable('disk_root', code='unsupported_type')
+            self.check_root()
+        except (OSError, ValueError) as error:
+            if self.fd is not None: os.close(self.fd); self.fd = None
+            if isinstance(error, ObservationUnavailable): raise
+            raise ObservationUnavailable('disk_root', error) from None
+
+    def __enter__(self): return self
+    def __exit__(self, *args):
+        os.close(self.fd); self.fd = None
+
+    @staticmethod
+    def identity(value): return value.st_dev, value.st_ino, stat.S_IFMT(value.st_mode)
+
+    def check_root(self):
+        try:
+            value, opened = self.root.lstat(), os.fstat(self.fd)
+            if self.identity(value) != self.pin or self.identity(opened) != self.pin:
+                raise ObservationUnavailable('disk_root', code='root_changed')
+            if value.st_uid != os.geteuid() or value.st_mode & 0o500 != 0o500:
+                raise ObservationUnavailable('disk_root', code='permission_changed')
+        except OSError as error: raise ObservationUnavailable('disk_root', error) from None
+
+    def check_bound(self, depth=0):
+        if time.monotonic() >= self.end or self.visited > self.MAX_ENTRIES or depth > self.MAX_DEPTH:
+            raise ObservationUnavailable('disk_walk', code='observation_bound')
+
+    def validate(self, value):
+        for field in ('st_dev', 'st_ino', 'st_blocks', 'st_size', 'st_ctime_ns'):
+            data = getattr(value, field, None)
+            if type(data) is not int or data < 0 or (field == 'st_ino' and data == 0):
+                raise ObservationUnavailable('disk_stat', code='invalid_data')
+        if value.st_dev != self.pin[0]:
+            raise ObservationUnavailable('disk_stat', code='cross_device')
+        if stat.S_IFMT(value.st_mode) not in (stat.S_IFDIR, stat.S_IFREG, stat.S_IFLNK,
+                                              stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK):
+            raise ObservationUnavailable('disk_stat', code='unsupported_type')
+        return value
+
+    def entry(self, parent, name, expected_inode=None):
+        self.check_bound()
+        try: return self.validate(os.stat(name, dir_fd=parent, follow_symlinks=False))
+        except FileNotFoundError as first:
+            if first.errno != errno.ENOENT:
+                raise ObservationUnavailable('disk_stat', first) from None
+            self.check_root()
+            try: current = self.validate(os.stat(name, dir_fd=parent, follow_symlinks=False))
+            except FileNotFoundError as second:
+                if second.errno == errno.ENOENT: raise _DiskChurn('verified_absence') from None
+                raise ObservationUnavailable('disk_stat', second) from None
+            except OSError as error: raise ObservationUnavailable('disk_stat', error) from None
+            if expected_inode is not None and current.st_ino != expected_inode:
+                raise _DiskChurn('verified_replacement') from None
+            # A bare ENOENT followed by the same inode isn't proof of churn.
+            raise ObservationUnavailable('disk_stat', first, code='ambiguous_absence') from None
+        except OSError as error: raise ObservationUnavailable('disk_stat', error) from None
+
+    def account(self, value):
+        value = self.validate(value)
+        key = value.st_dev, value.st_ino
+        if key in self.ledger and self.ledger[key][1] != value.st_ctime_ns:
+            # Inode reuse vs changed hard link cannot be distinguished safely.
+            raise _DiskChurn('verified_metadata_change')
+        self.ledger[key] = value.st_blocks * 512, value.st_ctime_ns
+
+    def walk(self, fd, depth):
+        self.check_bound(depth)
+        before = self.validate(os.fstat(fd))
+        key = before.st_dev, before.st_ino
+        if key in self.directories:
+            raise ObservationUnavailable('disk_walk', code='unsupported_type')
+        self.directories.add(key)
+        try:
+            with os.scandir(fd) as entries:
+                for item in entries:
+                    self.visited += 1; self.check_bound(depth)
+                    name = item.name
+                    if not name or name in ('.', '..') or '/' in name:
+                        raise ObservationUnavailable('disk_walk', code='invalid_data')
+                    first = self.entry(fd, name, item.inode())
+                    if stat.S_ISDIR(first.st_mode):
+                        try: child = os.open(name, self.flags, dir_fd=fd)
+                        except OSError as error:
+                            # Only independently confirmed absence/replacement may resample.
+                            if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                                current = self.entry(fd, name, first.st_ino)
+                                if self.identity(current) != self.identity(first):
+                                    raise _DiskChurn('verified_replacement') from None
+                            raise ObservationUnavailable('disk_walk', error) from None
+                        try:
+                            if self.identity(os.fstat(child)) != self.identity(first):
+                                raise _DiskChurn('verified_replacement')
+                            self.walk(child, depth + 1)
+                        finally: os.close(child)
+                    last = self.entry(fd, name, first.st_ino)
+                    if self.identity(first) != self.identity(last): raise _DiskChurn('verified_replacement')
+                    if (first.st_size, first.st_blocks, first.st_mtime_ns, first.st_ctime_ns) != (
+                            last.st_size, last.st_blocks, last.st_mtime_ns, last.st_ctime_ns):
+                        self.volatile += 1
+                    if not stat.S_ISDIR(last.st_mode): self.account(last)
+            after = self.validate(os.fstat(fd))
+            if (before.st_mtime_ns, before.st_ctime_ns, before.st_size, before.st_blocks) != (
+                    after.st_mtime_ns, after.st_ctime_ns, after.st_size, after.st_blocks): self.volatile += 1
+            self.account(after)
+        except OSError as error: raise ObservationUnavailable('disk_walk', error) from None
+
+    def sample(self):
+        began = time.monotonic(); self.end = began + 30
+        self.visited, self.volatile = 0, 0
+        churn = {'verified_absence': 0, 'verified_replacement': 0, 'verified_metadata_change': 0}
+        try:
+            for attempt in (1, 2):
+                self.check_root(); self.check_bound()
+                self.ledger, self.directories = {}, set()  # never reuse partial/cached totals
+                try:
+                    self.walk(self.fd, 0); self.check_root(); self.check_bound()
+                except _DiskChurn as changed:
+                    churn[changed.kind] += 1; self.check_root(); self.check_bound()
+                    if attempt == 1: continue
+                    raise ObservationUnavailable('disk_walk', code='volatility_bound') from None
+                total = sum(value[0] for value in self.ledger.values())
+                self.last = {'method': 'pinned_fd_allocated_blocks_v1', 'bytes': ((total + 1023) // 1024) * 1024,
+                             'passes': attempt, 'entries_visited_total': self.visited,
+                             'unique_nodes_in_completed_pass': len(self.ledger), 'verified_churn': churn,
+                             'metadata_changes_observed': self.volatile, 'seconds': time.monotonic() - began,
+                             'root_identity_checked': True, 'not_atomic_snapshot_or_quota': True,
+                             'accounting': 'unique_dev_inode_st_blocks_x512_rounded_to_1024'}
+                return self.last
+        except ObservationUnavailable as error:
+            error.detail['disk_sampling'] = {'entries_visited_total': self.visited, 'verified_churn': churn,
+                                             'seconds': time.monotonic() - began, 'partial_total_accepted': False}
+            raise
+
+
+def disk_usage(root, sampler=None):
+    if sampler is not None: return sampler.sample()['bytes']
+    # Legacy fixed-du comparator for controlled source fixtures; not enrolled.
     value = resource_command('du', root)
     try:
         rows = value.splitlines()
@@ -537,6 +696,8 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
     outputs = None
     known, peak, reason = set(), 0, None
     observation_failure, observation_stage = None, 'ps_capture'
+    disk_iteration_completed = False
+    persistence_safe = True
     cache_root = workspace / 'repository-cache'
     if cache_limit is not None:
         # A real empty directory before launch; later disappearance is unknown.
@@ -555,16 +716,19 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
             'import os,resource,sys; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execv(sys.argv[2],sys.argv[2:])',
             str(file_limit), *launch]
 
-    with (workspace / (name + '.stdout')).open('w+b') as stdout, (workspace / (name + '.stderr')).open('w+b') as stderr:
+    disk_context = ScopedDiskSampler(disk_root or workspace) if disk_limit is not None else contextlib.nullcontext(None)
+    with disk_context as disk_sampler, (workspace / (name + '.stdout')).open('w+b') as stdout, (workspace / (name + '.stderr')).open('w+b') as stderr:
         child = subprocess.Popen(launch, cwd=source, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             while child.poll() is None:
+                disk_iteration_completed = False
                 observation_stage = 'ps_capture'
                 peak = max(peak, process_usage(child.pid, known))
                 observation_stage = 'statvfs'
                 free_bytes = volume_usage(workspace)
-                observation_stage = 'du_capture'
-                disk_bytes = disk_usage(disk_root or workspace) if disk_limit else 0
+                observation_stage = 'disk_walk'
+                disk_bytes = disk_usage(disk_root or workspace, disk_sampler) if disk_limit else 0
+                disk_iteration_completed = True
                 observation_stage = 'cache_scan'
                 cached = cache_usage(cache_root) if cache_limit else 0
                 if disk_limit is not None and disk_bytes > disk_limit:
@@ -593,6 +757,14 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
                 except subprocess.TimeoutExpired:
                     os.killpg(child.pid, signal.SIGKILL)
             code = child.wait()
+        if disk_sampler is not None:
+            try: disk_sampler.check_root()
+            except ObservationUnavailable as error:
+                reason, observation_failure = 'resource_observation_unavailable', error.detail
+                persistence_safe, disk_iteration_completed = False, False
+        disk_observation = ({'latest_completed_sample': disk_sampler.last,
+                             'current_iteration_completed': disk_iteration_completed}
+                            if disk_sampler is not None and disk_sampler.last is not None else None)
         if public_acquisition_diagnostics and (code != 0 or reason):
             outputs = {'stdout': public_log_diagnostic(stdout),
                        'stderr': public_log_diagnostic(stderr)}
@@ -600,11 +772,16 @@ def bounded_run(argv, source, workspace, name, memory_bytes, seconds=3600, *, ne
                'seconds': time.monotonic() - began, 'sampling_is_not_kernel_oom_protection': True,
                'per_file_kernel_limit_bytes': file_limit, 'scoped_disk_limit_bytes': disk_limit,
                'shared_helper_ownership_not_inferred': True}
+    if disk_observation is not None:
+        receipt['disk_observation'] = disk_observation
     if observation_failure is not None:
         receipt['resource_observation'] = observation_failure
-    if outputs is not None:
-        export_public_failure(workspace, name, receipt, outputs)
-    (workspace / (name + '.receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')
+    if persistence_safe:
+        if outputs is not None: export_public_failure(workspace, name, receipt, outputs)
+        (workspace / (name + '.receipt.json')).write_text(json.dumps(receipt, indent=2) + '\n')
+    else:
+        receipt['persistence'] = 'unavailable_root_binding'
+        print('RESOURCE_OBSERVATION_FAILURE ' + json.dumps(receipt, sort_keys=True, ensure_ascii=True), flush=True)
     if code != 0 or reason:
         raise ValueError('bounded_phase_failed_read_exact_receipt_no_retry')
     return receipt
