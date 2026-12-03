@@ -533,6 +533,22 @@ class ScopedDiskSampler:
             record = max(previous[0], record[0]), record[1], record[2]
         ledger[key] = record
 
+    def combine(self, left, right):
+        """Consume exclusive same-sample maps; no metadata check is elided.
+
+        Every record was validated in its completed observational visit. Only
+        cross-map collisions need merge's generation/directory/max checks. An
+        O(1) ownership transfer needs no per-record copy or per-copy clock check.
+        Boundaries still fence this operation and each record actually merged.
+        """
+        self.check_bound()
+        if left is right:
+            raise ObservationUnavailable('disk_walk', code='invalid_data')
+        if len(left) < len(right): left, right = right, left
+        for key, record in right.items(): self.merge(left, key, record)
+        self.check_bound()
+        return left
+
     def walk_once(self, fd, depth):
         """Complete observational enumeration, not stable namespace membership."""
         before = self.validate(os.fstat(fd))
@@ -573,7 +589,7 @@ class ScopedDiskSampler:
                             previous = child_ledger[key]
                             child_ledger[key] = (max(previous[0], held.st_blocks * 512, last.st_blocks * 512),
                                                  held.st_ctime_ns, stat.S_IFDIR)
-                            for key, record in child_ledger.items(): self.merge(ledger, key, record)
+                            ledger = self.combine(ledger, child_ledger)
                         else:
                             last = self.entry(fd, name, first.st_ino)
                             if self.identity(first) != self.identity(last):
@@ -637,7 +653,8 @@ class ScopedDiskSampler:
             self.check_root(); self.check_bound()
             total = sum(value[0] for value in ledger.values())
             self.check_bound()
-            self.last = {'method': 'pinned_fd_observational_inventory_v3', 'bytes': ((total + 1023) // 1024) * 1024,
+            self.last = {'method': 'pinned_fd_observational_inventory_v4', 'bytes': ((total + 1023) // 1024) * 1024,
+                         'ledger_merge_strategy': 'exclusive_small_to_large_same_sample_maps',
                          'passes': self.root_passes, 'entries_visited_total': self.visited,
                          'unique_nodes_in_completed_pass': len(ledger), 'verified_churn': self.churn.copy(),
                          'local_subtree_rescans': self.local_rescans, 'directory_visits': self.directory_visits,

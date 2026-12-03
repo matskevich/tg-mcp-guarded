@@ -565,3 +565,42 @@ under the actual current-test environment. Existing pytest7.4.3/Python3.12.3 and
 pytest9.2.0 profiles are available locally; Python3.11.18 coverage remains a
 separate gap unless actually run. No dependency/interpreter download/new venv,
 CI rewrite, source publication or next measurement is authorized by this packet.
+
+## measured ledger ownership candidate (source223)
+
+Source only; no new publication/CI/Darwin run. UI221's exact lower operation
+inside its 30 s bound remains unknown. Controlled own Linux ext4 trees measured
+**before** changing the algorithm establish a separate, reproducible cost: a
+32-level/10k-node chain executes 330594 merge calls while a wide tree of similar
+cardinality mostly spends time in stat/validation. This does not identify an
+APFS or actual UI221 hotspot. Separate unprofiled alternating-order runs and
+fixed-function aggregate profiles avoid calling profiler overhead native speed.
+
+The candidate consumes exclusive **same-sample** ledgers small-to-large. All
+records have already passed entry/identity/allocation validation in their
+complete observational visits. Combining with an empty map transfers ownership
+in O(1); otherwise only the smaller map's records are merged into the larger
+using the UNCHANGED generation/type/directory-conflict/max-block check. A
+compatible hardlink union/max is commutative; incompatible records still deny
+that attempt. Alias input maps are invalid. No cached previous-sample ledger or
+public arbitrary-map input is introduced. If a parent lookup or merge fails,
+the entire attempt's owned map is discarded, even when it adopted a child's map.
+
+This removes redundant record copies through each ancestor, not metadata reads.
+Root checks, entry lookups, validation, child FD lifetime/parent binding, depth
+and entry accounting remain unchanged. Actual merged records retain their bound
+check; O(1) transfer has checks before/after instead of checks for nonexistent
+copy work. Final acceptance still checks the shared30s/1M/depth64. The guard
+methods/merge itself have identical AST; controlled profiles assert identical
+stat/fstat/open/close, root-check, validation and entry-call counts. Deep native
+fixtures verify one record move/account per node, repeat freshness and duparity.
+
+The private packet includes baseline/candidate wide/deep/balanced/hardlink and
+~100k-entry measurements. Deep cost improves materially; shallow/hardlink gains
+are small or noisy, not a universal throughput promise. No Linux fit becomes
+Darwin fit, no larger budget/longer cadence or resource allowance is inferred.
+All original numeric/file/network/archive/graph/assertion/XML/conservation/
+rollback guards and observational-policy boundaries remain. Unknown faults,
+continuous unmeasurable churn, generation ambiguity and invalid roots still stop.
+Only fixed `method`/`ledger_merge_strategy` metadata identifies the algorithm;
+no new runtime log reader, paths, names, environment or private data export.
