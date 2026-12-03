@@ -160,13 +160,33 @@ are not kernel aggregate quotas or exact wire accounting. the downloader host
 filter is not a universal sandbox for arbitrary repository-rule subprocesses;
 only immutable reviewed dependency source is enrolled in the public stage.
 this candidate must not be described as satisfying a stronger hard aggregate
-network/memory guarantee. no suitable aggregate macOS control has been proved in
-this source packet. independent review must either accept this explicitly bounded
-measurement policy on the ephemeral standard host, or require a narrower source
-mechanism before any push/job. no source readiness/closure-fit guarantee or
-automatic permission is inferred from this workflow file.
+network/memory guarantee. independent review182 accepts these honest stop limits
+as bounded measurement; inventing aggregate kernel quotas is not a new task or
+prerequisite. no source readiness/closure-fit guarantee or automatic execution
+permission is inferred from this workflow file. after the narrow accepted-phase
+correction is reviewed, the next boundary is one separately authorized bounded
+readiness measurement, not another inventory. no push/job/download is performed
+by this source correction.
 
 all source tests are synthetic/Linux-only; no bootstrap or simulator call was
 made. exact method-level XCTest XML evidence is mandatory, so an exit-zero run
 with zero, unrelated or skipped tests fails. every source drift/timeout/unknown
 origin/missing cache/resource failure stops without a job rerun or paid upgrade.
+
+
+## accepted-phase prerequisite correction
+
+`ipc.receipt.json` remains raw process diagnostics. exit zero alone cannot open a
+later phase. only after fresh exact XCTest XML, post-execution whole-source
+conservation and unchanged manifest succeed does the driver atomically save
+`ipc.accepted.json`. it binds the manifest digest, selected runtime, exact XML
+proof and raw receipt hash. primitive/fullsync reread and verify that acceptance
+and the current XML before launching any new process. their original runtime and
+source guards still apply. analysis/fullsync raw diagnostics are not minted as
+selected-XCTest or full-suite acceptance.
+
+before a new phase attempt, prior canonical acceptance is moved to inert history,
+even if that attempt later fails a precheck. missing/bad/skipped/unchanged stale
+XML or failed conservation cannot leave reusable success. raw diagnostics remain
+separate. this is a local disposable-job receipt protocol, not an actual simulator
+result or a distributed attestation. no original fixtures/tests/assertions change.

@@ -376,17 +376,84 @@ def xctest_results(source, phase):
     expected = ['testRealSimulatorXCTestExecutes'] if phase == 'ipc' else re.findall(
         r'func (test\w+)\(', (HERE / 'LinkedDiscussionRichParagraphLayoutTests.swift').read_text())
     path = Path(source) / 'bazel-testlogs/submodules/InstantPageUI' / target / 'test.xml'
-    tree = ET.parse(path)
+    xml_bytes = path.read_bytes()
+    tree = ET.fromstring(xml_bytes)
     cases = list(tree.iter('testcase'))
     if (not cases or any(any(node.tag in ('failure', 'error', 'skipped') for node in case) for case in cases)
             or any(not any(name in case.get('name', '') for case in cases) for name in expected)):
         raise ValueError('actual_expected_xctest_methods_not_verified')
-    return {'target': target, 'methods_verified': expected, 'test_xml_sha256': digest(path)}
+    return {'target': target, 'methods_verified': expected, 'test_xml_sha256': hashlib.sha256(xml_bytes).hexdigest()}
+
+
+def xctest_path(source, phase):
+    if phase not in ('ipc', 'primitive'):
+        return None
+    target = 'Issue89IPCProbe' if phase == 'ipc' else 'Issue89CharacterizationTests'
+    return Path(source) / 'bazel-testlogs/submodules/InstantPageUI' / target / 'test.xml'
+
+
+def xml_identity(path):
+    if path is None or not path.exists():
+        return None
+    value = path.stat()
+    return value.st_dev, value.st_ino, value.st_mtime_ns, value.st_ctime_ns, value.st_size
+
+
+def require_accepted_phase(workspace, phase, manifest, manifest_sha256):
+    """Raw exit-zero diagnostics are never a prerequisite acceptance."""
+    try:
+        accepted = json.loads((workspace / (phase + '.accepted.json')).read_text())
+        raw_path = workspace / (phase + '.receipt.json')
+        raw_bytes = raw_path.read_bytes()
+        raw = json.loads(raw_bytes)
+        if (type(accepted['version']) is not int or accepted['version'] != 1
+                or accepted['phase'] != phase or accepted['accepted'] is not True
+                or accepted['manifest_sha256'] != manifest_sha256
+                or digest(workspace / 'manifest.json') != manifest_sha256
+                or accepted['runtime'] != manifest['runtime']
+                or accepted['raw_receipt_sha256'] != hashlib.sha256(raw_bytes).hexdigest()
+                or type(raw['exit']) is not int or raw['exit'] != 0 or raw['stop_reason'] is not None
+                or accepted['actual_tests'] != xctest_results(Path(manifest['source']), phase)):
+            raise ValueError('accepted_phase_invalid')
+        return accepted
+    except (OSError, ValueError, TypeError, KeyError, ET.ParseError):
+        raise ValueError('accepted_phase_missing_stale_or_invalid') from None
+
+
+def save_accepted_phase(workspace, phase, manifest, manifest_sha256, tests, conservation):
+    if digest(workspace / 'manifest.json') != manifest_sha256:
+        raise ValueError('phase_manifest_changed')
+    raw_bytes = (workspace / (phase + '.receipt.json')).read_bytes()
+    raw = json.loads(raw_bytes)
+    if type(raw['exit']) is not int or raw['exit'] != 0 or raw['stop_reason'] is not None:
+        raise ValueError('raw_phase_not_successful')
+    accepted = {'version': 1, 'phase': phase, 'accepted': True,
+                'manifest_sha256': manifest_sha256, 'runtime': manifest['runtime'],
+                'actual_tests': tests, 'conservation_after': conservation,
+                'raw_receipt_sha256': hashlib.sha256(raw_bytes).hexdigest()}
+    target = workspace / (phase + '.accepted.json')
+    pending = workspace / (phase + '.accepted.pending-' + str(time.time_ns()))
+    with pending.open('x') as output:
+        json.dump(accepted, output, indent=2)
+        output.write('\n')
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(pending, target)
+    return accepted
 
 
 def execute(workspace, phase):
     workspace = Path(workspace).resolve()
-    manifest = json.loads((workspace / 'manifest.json').read_text())
+    if phase not in ('analysis', 'ipc', 'primitive', 'fullsync'):
+        raise ValueError('unknown_phase')
+    accepted_path = workspace / (phase + '.accepted.json')
+    if accepted_path.exists():
+        # Preserve evidence, but invalidate previous success BEFORE any new guard
+        # or attempt can fail. Only the canonical accepted filename is trusted.
+        os.replace(accepted_path, workspace / (phase + '.accepted.previous-' + str(time.time_ns())))
+    manifest_bytes = (workspace / 'manifest.json').read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes)
     source = Path(manifest['source'])
     conservation = conserve_source(manifest)
     if digest(source / 'submodules/InstantPageUI/BUILD') != manifest['installed_build_sha256']:
@@ -404,6 +471,8 @@ def execute(workspace, phase):
         # Original sync runners are not the new InstantPageUI alias. Never
         # silently replace required 26.5 coverage with 27.x characterization.
         select_runtime(fresh, '26.5')
+    if phase in ('primitive', 'fullsync'):
+        require_accepted_phase(workspace, 'ipc', manifest, manifest_sha256)
     # No token, profile, account initialization or API permission is provided.
     # Probe loopback AND external denial independently before any test execution.
     probe = """import errno,socket
@@ -417,21 +486,24 @@ print('independent_loopback_and_egress_denied')
     if budget <= 0:
         raise ValueError('insufficient_host_headroom')
     deny = bounded_run(['/usr/bin/python3', '-c', probe], source, workspace, 'egress', budget, 30)
-    if phase not in ('analysis', 'ipc'):
-        ipc = json.loads((workspace / 'ipc.receipt.json').read_text())
-        if ipc['exit'] != 0 or ipc['stop_reason']:
-            raise ValueError('real_simulator_ipc_not_accepted')
     started = workspace / 'execution-start.json'
     if not started.exists():
         started.write_text(json.dumps({'at': time.time()}) + '\n')
     remaining = 3600 - (time.time() - json.loads(started.read_text())['at'])
     if remaining <= 0:
         raise ValueError('total_one_hour_budget_exhausted_no_retry')
+    previous_xml = xml_identity(xctest_path(source, phase))
     result = bounded_run(bazel_command(manifest, phase), source, workspace, phase, budget, remaining,
                          disk_root=workspace.parent, disk_limit=8 * 1024 ** 3, file_limit=512 * 1024 ** 2)
     actual_tests = xctest_results(source, phase)
+    if xctest_path(source, phase) is not None and xml_identity(xctest_path(source, phase)) == previous_xml:
+        raise ValueError('actual_xctest_xml_not_refreshed')
     conservation_after = conserve_source(manifest)
-    return {'phase': phase, 'egress': deny, 'result': result, 'runtime': manifest['runtime'],
+    # Only the selected XCTest phases produce an accepted-phase certificate.
+    # Analysis/fullsync diagnostics do not imply selected-XCTest/full-suite acceptance.
+    accepted = (save_accepted_phase(workspace, phase, manifest, manifest_sha256, actual_tests, conservation_after)
+                if phase in ('ipc', 'primitive') else None)
+    return {'phase': phase, 'accepted_phase': accepted, 'egress': deny, 'result': result, 'runtime': manifest['runtime'],
             'conservation_after': conservation_after, 'actual_tests': actual_tests,
             'conservation': conservation, 'bubble_or_intended_device_accepted': False, 'model_provider_calls_authorized': False}
 
