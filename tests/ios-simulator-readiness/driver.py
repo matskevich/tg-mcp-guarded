@@ -12,6 +12,7 @@ import os
 import platform
 import re
 import signal
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -107,6 +108,66 @@ def configuration(bazel):
     }
 
 
+def tracked_snapshot(source):
+    """All original tracked bytes/modes, including initialized submodule content."""
+    source = Path(source)
+    files = {}
+    entries = command(['git', 'ls-files', '--stage', '-z'], cwd=source).split('\0')
+    for entry in entries:
+        if not entry:
+            continue
+        metadata, path = entry.split('\t', 1)
+        mode, oid, stage = metadata.split()
+        if stage != '0':
+            raise ValueError('unmerged_source_index')
+        item = source / path
+        if mode == '160000':
+            initialized = (item / '.git').exists()
+            files[path] = {'gitlink': oid, 'initialized': initialized}
+            if initialized:
+                if command(['git', 'rev-parse', 'HEAD'], cwd=item).strip() != oid:
+                    raise ValueError('submodule_head_drift')
+                files[path]['tracked'] = tracked_snapshot(item)
+        elif item.is_symlink():
+            files[path] = {'kind': 'symlink', 'target': os.readlink(item), 'oid': oid}
+        else:
+            files[path] = {'kind': 'file', 'sha256': digest(item),
+                           'executable': bool(item.stat().st_mode & stat.S_IXUSR), 'oid': oid}
+    return files
+
+
+def mutation_roster(source):
+    value = command(['git', 'status', '--porcelain', '-z', '--untracked-files=all'], cwd=source)
+    rows = [row for row in value.split('\0') if row]
+    if any(row[:2] not in (' M', '??') for row in rows):
+        raise ValueError('foreign_index_or_source_mutation')
+    return {row[3:] for row in rows}
+
+
+def conserve_source(manifest, *, restored=False):
+    source = Path(manifest['source'])
+    if command(['git', 'rev-parse', 'HEAD'], cwd=source).strip() != UPSTREAM:
+        raise ValueError('source_head_changed_preserve_foreign_bytes')
+    original = manifest['original_tracked_source']
+    expected = json.loads(json.dumps(original))
+    if not restored:
+        expected['submodules/InstantPageUI/BUILD']['sha256'] = manifest['installed_build_sha256']
+    if tracked_snapshot(source) != expected:
+        raise ValueError('original_tracked_source_drift_preserve_foreign_bytes')
+    allowed = set() if restored else {
+        'submodules/InstantPageUI/BUILD',
+        'submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift',
+        'submodules/InstantPageUI/Issue89Readiness/IPCProbe.swift',
+        'submodules/TelegramCore/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift',
+    }
+    if mutation_roster(source) != allowed:
+        raise ValueError('source_mutation_roster_changed_preserve_foreign_bytes')
+    # Ignored Bazel output trees are not original tracked source. They are never
+    # reset/cleaned here; original files/index/submodule snapshots remain exact.
+    return {'pinned_head_verified': True, 'all_original_tracked_source_verified': True,
+            'exact_mutation_roster_verified': True, 'ignored_outputs_not_read_or_reset': True}
+
+
 def prepare(source, workspace, report, version):
     source, workspace = Path(source).resolve(), Path(workspace).resolve()
     if workspace == source or workspace in source.parents or source in workspace.parents:
@@ -120,6 +181,7 @@ def prepare(source, workspace, report, version):
     if digest(build) != BUILD_SHA or fixture.exists() or digest(HERE / fixture.name) != FIXTURE_SHA:
         raise ValueError('source_or_fixture_drift')
     selected = select_runtime(report, version)
+    original_tracked = tracked_snapshot(source)
     core = source / 'submodules/TelegramCore/Tests/StateSync/LinkedDiscussionRichHistoryTests.swift'
     if core.exists() or digest(HERE.parent / 'ios-linked-discussion' / core.name) != CORE_FIXTURE_SHA:
         raise ValueError('core_fixture_drift_or_existing_copy')
@@ -175,7 +237,7 @@ ios_unit_test(
     core.parent.mkdir(parents=True, exist_ok=True)
     core.write_bytes((HERE.parent / 'ios-linked-discussion' / core.name).read_bytes())
     manifest = {'source': str(source), 'workspace': str(workspace), 'source_revision': UPSTREAM,
-                'original_build_sha256': BUILD_SHA, 'installed_build_sha256': digest(build),
+                'original_build_sha256': BUILD_SHA, 'original_tracked_source': original_tracked, 'installed_build_sha256': digest(build),
                 'fixture_sha256': FIXTURE_SHA, 'core_fixture_sha256': CORE_FIXTURE_SHA,
                 'ipc_probe_sha256': digest(HERE / 'IPCProbe.swift'), 'runtime': selected, 'report': report,
                 'credentials_enrolled': False, 'profile_created': False,
@@ -188,13 +250,13 @@ def bazel_command(manifest, phase):
     workspace = Path(manifest['workspace'])
     start = [manifest['report']['bazel'], '--nosystem_rc', '--nohome_rc', '--batch', '--output_user_root=' + str(workspace / 'bazel-user')]
     common = ['--override_module=build_configuration=' + str(workspace / 'configuration'),
-              '--repository_cache=' + str(workspace / 'repository-cache'), '--nofetch',
+              '--repository_cache=' + str(workspace / 'repository-cache'), '--nofetch', '--lockfile_mode=error',
               '--jobs=2', '--local_test_jobs=2', '--features=swift.use_global_module_cache',
               '-c', 'dbg', '--ios_multi_cpus=sim_arm64', '--watchos_cpus=arm64_32',
               '--@build_bazel_rules_swift//swift:copt=-j', '--@build_bazel_rules_swift//swift:copt=2',
               '--//Telegram:disableProvisioningProfiles', '--define=buildNumber=10000']
     if phase == 'analysis':
-        return start + ['build', '--nobuild'] + common + ['--', PRIMITIVE, *SYNC]
+        return start + ['build', '--nobuild'] + common + ['--', PRIMITIVE, '//submodules/InstantPageUI:Issue89IPCProbe']
     flags = ['--cache_test_results=no', '--test_output=errors', '--build_tests_only', '--keep_going']
     if phase == 'ipc':
         return start + ['test'] + flags + common + ['--', '//submodules/InstantPageUI:Issue89IPCProbe']
@@ -210,6 +272,7 @@ def rollback(workspace):
     workspace = Path(workspace)
     m = json.loads((workspace / 'manifest.json').read_text())
     source = Path(m['source'])
+    conserve_source(m)
     build = source / 'submodules/InstantPageUI/BUILD'
     fixture = source / 'submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift'
     probe = source / 'submodules/InstantPageUI/Issue89Readiness/IPCProbe.swift'
@@ -225,7 +288,8 @@ def rollback(workspace):
     probe.unlink()
     probe.parent.rmdir()
     core.unlink()
-    return {'rollback': 'exact_four_test_paths', 'production_changed': False}
+    proof = conserve_source(m, restored=True)
+    return {'rollback': 'exact_four_test_paths', 'production_changed': False, 'conservation': proof}
 
 
 def process_usage(root_pid, known):
@@ -292,6 +356,7 @@ def execute(workspace, phase):
     workspace = Path(workspace).resolve()
     manifest = json.loads((workspace / 'manifest.json').read_text())
     source = Path(manifest['source'])
+    conservation = conserve_source(manifest)
     if digest(source / 'submodules/InstantPageUI/BUILD') != manifest['installed_build_sha256']:
         raise ValueError('prepared_source_drift')
     if (digest(source / 'submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift') != FIXTURE_SHA
@@ -331,8 +396,10 @@ print('independent_loopback_and_egress_denied')
     if remaining <= 0:
         raise ValueError('total_one_hour_budget_exhausted_no_retry')
     result = bounded_run(bazel_command(manifest, phase), source, workspace, phase, budget, remaining)
+    conservation_after = conserve_source(manifest)
     return {'phase': phase, 'egress': deny, 'result': result, 'runtime': manifest['runtime'],
-            'bubble_or_intended_device_accepted': False, 'model_provider_calls_authorized': False}
+            'conservation_after': conservation_after,
+            'conservation': conservation, 'bubble_or_intended_device_accepted': False, 'model_provider_calls_authorized': False}
 
 
 def main():

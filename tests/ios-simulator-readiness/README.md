@@ -58,6 +58,22 @@ harness. it never imports provider/telethon startup or production build tools.
   test files after hash checks. drift/unknown stops rollback. no source history,
   production config, cache, account or ledger is reset.
 
+## whole-source conservation correction
+
+preparation records every original tracked file's byte/mode identity and initialized
+submodule trees. before **each** execution and before/after rollback, the driver
+requires the pinned HEAD, unchanged original index/tree/bytes, and exactly the
+four known test-path mutations. production-file, original-test, HEAD or foreign
+untracked drift denies execution and rollback while retaining foreign bytes.
+ignored Bazel outputs remain outside original tracked source and are never reset.
+post-execution conservation is checked too. no `production_changed=false` receipt
+is emitted if conservation cannot be established. these are disposable single-job
+checks, not a distributed atomicity guarantee against another writer.
+
+minimal readiness analysis now covers the real IPC and primitive target graph;
+the required fullsync phase retains its separate exact four original patterns.
+no original test or assertion was removed by this measurement-scope change.
+
 ## deliberately separate gates
 
 this new alias covers only the primitive/IPC target. the original full-sync

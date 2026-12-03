@@ -24,7 +24,14 @@ def fake_tree(tmp_path, monkeypatch):
     (build.parent / 'Tests').mkdir()
     build.write_text('swift_library(name = "InstantPageUI")\n')
     monkeypatch.setattr(driver, 'BUILD_SHA', driver.digest(build))
-    monkeypatch.setattr(driver, 'command', lambda args, **kw: driver.UPSTREAM + '\n' if 'rev-parse' in args else '')
+    (source / 'original-production.swift').write_text('original production')
+    (build.parent / 'Tests/OriginalTests.swift').write_text('original assertions')
+    (source / '.gitignore').write_text('bazel-*\n')
+    for args in (['git', 'init', '-q'], ['git', 'add', '.'],
+                 ['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture']):
+        subprocess.run(args, cwd=source, check=True, capture_output=True)
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+    monkeypatch.setattr(driver, 'UPSTREAM', head)
     return source, build
 
 
@@ -87,7 +94,7 @@ def test_exact_prepare_production_prefix_and_rollback(tmp_path, monkeypatch):
     assert (workspace / 'configuration/provisioning/BUILD').read_text() == 'exports_files([])\n'
     assert driver.rollback(workspace)['rollback'] == 'exact_four_test_paths'
     assert build.read_bytes() == original
-    assert list((source / 'submodules/InstantPageUI/Tests').iterdir()) == []
+    assert [p.name for p in (source / 'submodules/InstantPageUI/Tests').iterdir()] == ['OriginalTests.swift']
     assert not (source / 'submodules/InstantPageUI/Issue89Readiness').exists()
 
 
@@ -106,7 +113,7 @@ def test_rollback_drift_preserves_changed_files(tmp_path, monkeypatch):
     driver.prepare(source, workspace, report(), '27.1')
     build.write_text(build.read_text() + '# another writer\n')
     changed = build.read_bytes()
-    with pytest.raises(ValueError, match='rollback_drift'):
+    with pytest.raises(ValueError, match='original_tracked_source_drift'):
         driver.rollback(workspace)
     assert build.read_bytes() == changed
 
@@ -180,3 +187,41 @@ def test_apple_execution_cannot_be_claimed_from_linux():
     if driver.platform.system() != 'Darwin':
         with pytest.raises(ValueError, match='actual_apple_arm64_required'):
             driver.inspect('/not-executed-bazel', '/not-read-source')
+
+
+@pytest.mark.parametrize('change', ['production', 'original_test', 'head', 'foreign_untracked'])
+def test_original_source_or_head_drift_denies_execute_and_rollback_preserving_foreign_bytes(tmp_path, monkeypatch, change):
+    source, _ = fake_tree(tmp_path, monkeypatch)
+    workspace = tmp_path / 'fixture'
+    driver.prepare(source, workspace, report(), '27.1')
+    foreign = source / 'original-production.swift'
+    if change == 'production':
+        foreign.write_text('foreign production change')
+    elif change == 'original_test':
+        foreign = source / 'submodules/InstantPageUI/Tests/OriginalTests.swift'
+        foreign.write_text('foreign original assertion change')
+    elif change == 'foreign_untracked':
+        foreign = source / 'new-foreign.swift'
+        foreign.write_text('untracked foreign source')
+    else:
+        subprocess.run(['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                        'commit', '--allow-empty', '-qm', 'foreign head'], cwd=source, check=True)
+    before = foreign.read_bytes()
+    for operation in (lambda: driver.execute(workspace, 'analysis'), lambda: driver.rollback(workspace)):
+        with pytest.raises(ValueError, match='preserve_foreign_bytes'):
+            operation()
+        assert foreign.read_bytes() == before
+    assert (source / 'submodules/InstantPageUI/Tests/LinkedDiscussionRichParagraphLayoutTests.swift').exists()
+
+
+def test_ignored_bazel_outputs_do_not_waive_original_source_conservation(tmp_path, monkeypatch):
+    source, _ = fake_tree(tmp_path, monkeypatch)
+    workspace = tmp_path / 'fixture'
+    manifest = driver.prepare(source, workspace, report(), '27.1')
+    outputs = source / 'bazel-out'
+    outputs.mkdir()
+    (outputs / 'generated').write_text('fixture generated output')
+    assert driver.conserve_source(manifest)['all_original_tracked_source_verified'] is True
+    (source / 'original-production.swift').write_text('foreign change')
+    with pytest.raises(ValueError, match='original_tracked_source_drift'):
+        driver.conserve_source(manifest)
