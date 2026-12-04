@@ -105,7 +105,7 @@ def test_detect_live_session_conflict_same_profile_same_session(monkeypatch, tmp
             '"pid": 111, '
             '"profile": "read", '
             f'"session_path": "{session_path}", '
-            '"updated_at": 1'
+            f'"updated_at": {int(time.time())}'
             "}"
             "}}"
         ),
@@ -592,3 +592,35 @@ async def test_evicted_owner_drops_its_connection(monkeypatch, tmp_path):
 
     assert client.disconnected is True
     assert ctx._client is None
+
+
+def test_linux_fingerprint_matches_existing_claim_without_fork(monkeypatch):
+    if not __import__('sys').platform.startswith('linux'):
+        pytest.skip('linux procfs')
+    expected = common.subprocess.run(['ps', '-o', 'lstart=', '-p', str(os.getpid())],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+    def no_fork(*args, **kwargs):
+        raise AssertionError('fingerprinting must not fork under registry lock')
+    monkeypatch.setattr(common.subprocess, 'run', no_fork)
+    assert common._process_fingerprint(os.getpid()) == expected
+    assert common._process_command(os.getpid())
+    assert common._is_claim_owner_alive({'pid': os.getpid(), 'fingerprint': expected})
+    assert not common._is_claim_owner_alive({'pid': os.getpid(), 'fingerprint': 'recycled-pid'})
+
+
+def test_missing_procfs_keeps_ps_fallback(monkeypatch):
+    monkeypatch.setattr(common, '_proc_field', lambda *_: (_ for _ in ()).throw(FileNotFoundError()))
+    monkeypatch.setattr(common.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0, stdout='legacy start\n'))
+    assert common._process_fingerprint(os.getpid()) == 'legacy start'
+
+
+def test_proc_stat_comm_with_spaces_and_parentheses(monkeypatch):
+    from pathlib import Path
+    original = Path.read_text
+    def read(path, *args, **kwargs):
+        if str(path) == '/proc/123/stat':
+            return '123 (worker (busy) name) ' + ' '.join(['S'] + ['0'] * 18 + ['100'])
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', read)
+    monkeypatch.setattr(common, '_linux_boot_clock', lambda: (1000, 100))
+    assert common._proc_field(123, 'lstart=') == time.strftime('%a %b %e %H:%M:%S %Y', time.localtime(1001))

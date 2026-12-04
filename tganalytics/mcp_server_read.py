@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 
 from dotenv import load_dotenv
 
@@ -18,10 +19,12 @@ os.environ.setdefault("TG_ACTION_PROCESS", "0")
 os.environ.setdefault("TG_SESSION_RUNTIME_MODE", "copy")
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
+from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 from mcp_server_common import MCPServerContext  # noqa: E402
 
 from tganalytics.infra.limiter import get_rate_limiter, safe_call  # noqa: E402
 from tganalytics.infra.metrics import snapshot  # noqa: E402
+from tganalytics.domain.read_outcome import history_result, read_error  # noqa: E402
 
 SERVER_NAME = os.environ.get("TG_MCP_SERVER_NAME", "tganalytics-read")
 ALLOW_SESSION_SWITCH = os.environ.get("TG_ALLOW_SESSION_SWITCH", "1") == "1"
@@ -90,16 +93,25 @@ async def tg_get_messages(
     max_id: int = 0,
     offset_id: int = 0,
 ) -> dict:
-    """Get messages from a Telegram dialog target (group/channel/direct chat)."""
-    manager = await ctx.get_manager()
-    messages = await manager.get_messages(
-        group,
-        limit=limit,
-        min_id=min_id,
-        max_id=max_id,
-        offset_id=offset_id,
-    )
-    return {"count": len(messages), "messages": messages}
+    """Read history; empty is not deletion. Failures are typed MCP errors, not count=0."""
+    stage = "manager"
+    try:
+        manager = await ctx.get_manager()
+        stage = "history"
+        messages = await manager.get_messages(
+            group,
+            limit=limit,
+            min_id=min_id,
+            max_id=max_id,
+            offset_id=offset_id,
+        )
+        return history_result(messages)
+    except Exception as exc:
+        failure = read_error(exc, stage)
+        # MCP isError=true prevents old count-only clients treating failure as empty.
+        raise ToolError(json.dumps({
+            "error": str(failure), "read_outcome": failure.outcome,
+        })) from None
 
 
 @mcp.tool()
@@ -388,6 +400,64 @@ async def tg_get_stats() -> dict:
 async def tg_auth_status() -> dict:
     """Check whether current/default Telegram session is authorized."""
     return await ctx.auth_status()
+
+
+@mcp.tool()
+async def tg_get_full_message(group: str, message_id: int, text_offset: int = 0,
+                              text_limit: int = 16000) -> dict:
+    """Read exact full text/rich tree, media, entities and reply identity.
+
+    Follow next_text_offset until null. Offsets count Unicode code points.
+    projection_complete=false is explicit unsupported text rendering; the raw
+    rich tree remains available. A server-truncated rich tree is never complete.
+    """
+    from tganalytics.infra.rich_messages import full_message
+    if type(text_offset) is not int or text_offset < 0 or not 1 <= text_limit <= 64000:
+        return {"success": False, "error_code": "invalid_text_window"}
+    result = await full_message(await ctx.get_manager(), group, message_id)
+    text = result.get("text")
+    if isinstance(text, str):
+        end = min(len(text), text_offset + text_limit)
+        result.update(text=text[text_offset:end], text_offset=text_offset,
+                      text_length=len(text), next_text_offset=end if end < len(text) else None)
+    return result
+
+
+@mcp.tool()
+async def tg_get_discussion_root(channel: str, channel_post_id: int) -> dict:
+    """Resolve exact post to its forwarded linked-discussion root, not the post id.
+
+    Matches forward channel identity and channel_post; no write or read receipt.
+    """
+    from tganalytics.infra.rich_messages import discussion_root
+    return await discussion_root(await ctx.get_manager(), channel, channel_post_id)
+
+
+
+
+@mcp.tool()
+async def tg_get_forum_topics(group: str, limit: int = 100) -> dict:
+    """Read bounded forum topic ids/titles and owner access independently of actions."""
+    from tganalytics.infra.forum_schema import GetForumTopicsRequest, GetForumTopicsByIDRequest
+    manager = await ctx.get_manager()
+    entity = await manager._resolve_target_entity(group)
+    result = await safe_call(ctx.client, GetForumTopicsRequest(channel=entity, offset_date=None,
+                            offset_id=0, offset_topic=0, limit=max(1, min(limit, 100))), operation_type="api")
+    # The list index can lag a rename/close; fetch current states by exact ids.
+    topics = result.topics
+    if topics:
+        exact = await safe_call(ctx.client, GetForumTopicsByIDRequest(
+            channel=entity, topics=[t.id for t in topics]), operation_type="api")
+        topics = exact.topics
+    return {"group": group, "forum": bool(getattr(entity, "forum", False)),
+            "creator": bool(getattr(entity, "creator", False)), "count": result.count,
+            "topics": [{"id": t.id, "title": getattr(t, "title", ""),
+                        "top_message": getattr(t, "top_message", None),
+                        "closed": bool(getattr(t, "closed", False)),
+                        "hidden": bool(getattr(t, "hidden", False)),
+                        "pinned": bool(getattr(t, "pinned", False))} for t in topics]}
+from mcp_channel_publishing import register_read
+register_read(mcp, ctx)
 
 
 if __name__ == "__main__":
