@@ -9,6 +9,8 @@ import os
 import stat
 from pathlib import Path
 
+from .peer_subscription import PeerSubscriptionError, username_hint
+
 
 async def read_event_socket(
     path: str, after_seq: int = 0, limit: int = 20, timeout_seconds: int = 0
@@ -43,11 +45,20 @@ async def read_event_socket(
 
 
 class EventSocket:
-    def __init__(self, spool, transport_connected=None, subscribe=None, *, outgoing_sender_id=None):
+    def __init__(
+        self,
+        spool,
+        transport_connected=None,
+        subscribe=None,
+        *,
+        outgoing_sender_id=None,
+        subscribe_hint=None,
+    ):
         self.spool = spool
         self.changed = asyncio.Condition()
         self.transport_connected = transport_connected
         self.subscribe = subscribe
+        self.subscribe_hint = subscribe_hint
         if outgoing_sender_id is not None and outgoing_sender_id != spool.account_id:
             raise ValueError("outgoing account mismatch")
         self.outgoing_sender_id = outgoing_sender_id
@@ -72,23 +83,18 @@ class EventSocket:
         return inserted
 
     async def handle(self, reader, writer):
+        phase = "admission"
         try:
             if self.waiters >= 32:
-                raise ValueError("too_many_waiters")
+                raise PeerSubscriptionError("waiter_capacity", phase)
             self.waiters += 1
             try:
+                phase = "request_read"
                 line = await asyncio.wait_for(reader.readline(), 3)
+                phase = "request_validation"
                 args = json.loads(line)
                 if not isinstance(args, dict):
                     raise ValueError("invalid_request")
-                if "add_peer" in args:
-                    peer = args["add_peer"]
-                    if type(peer) is not int or peer == 0 or self.subscribe is None or not self.ready:
-                        raise ValueError("subscription_unavailable")
-                    try:
-                        await self.subscribe(peer)
-                    except Exception:
-                        raise ValueError("peer_subscription_failed") from None
                 after, limit, timeout = (
                     args.get("after_seq", 0),
                     args.get("limit", 20),
@@ -101,6 +107,38 @@ class EventSocket:
                     or not 0 <= timeout <= 50
                 ):
                     raise ValueError("invalid_request")
+                hint = args.get("username_hint")
+                if hint is not None:
+                    hint = username_hint(hint)
+                    if "add_peer" not in args or self.subscribe_hint is None:
+                        raise ValueError("invalid_request")
+                if "add_peer" in args:
+                    peer = args["add_peer"]
+                    if type(peer) is not int or peer == 0:
+                        raise ValueError("invalid_request")
+                    if self.subscribe is None or not self.ready:
+                        raise PeerSubscriptionError(
+                            "subscription_unavailable", "admission"
+                        )
+                    phase = "subscription"
+                    try:
+                        # Keep the existing one-argument callback compatible.
+                        async with asyncio.timeout(8):
+                            if hint is None:
+                                await self.subscribe(peer)
+                            else:
+                                await self.subscribe_hint(peer, username_hint=hint)
+                    except PeerSubscriptionError:
+                        raise
+                    except asyncio.TimeoutError:
+                        raise PeerSubscriptionError(
+                            "subscription_timeout", phase
+                        ) from None
+                    except Exception:
+                        raise PeerSubscriptionError(
+                            "peer_subscription_failed", phase
+                        ) from None
+                phase = "event_wait"
                 async with self.changed:
                     result = self.spool.read(after, limit)
                     if (
@@ -112,10 +150,12 @@ class EventSocket:
                         try:
                             await asyncio.wait_for(
                                 self.changed.wait_for(
-                                    lambda: bool(
-                                        self.spool.read(after, limit).get("events")
+                                    lambda: (
+                                        bool(
+                                            self.spool.read(after, limit).get("events")
+                                        )
+                                        or not self.ready
                                     )
-                                    or not self.ready
                                 ),
                                 timeout,
                             )
@@ -123,16 +163,32 @@ class EventSocket:
                             pass
                         result = self.spool.read(after, limit)
                     result["receiver_ready"] = self.ready
-                    # Consumers bind a watch to the receiver's actual scope.
                     result["account_id"] = self.spool.account_id
                     result["peer_ids"] = sorted(self.spool.peers)
                     result["dynamic_peers"] = self.subscribe is not None
+                    result["username_bootstrap"] = self.subscribe_hint is not None
                     if self.outgoing_sender_id is not None:
                         result["outgoing_sender_id"] = self.outgoing_sender_id
             finally:
                 self.waiters -= 1
-        except (ValueError, TypeError, asyncio.TimeoutError, asyncio.LimitOverrunError):
-            result = {"error": "invalid_event_request"}
+        except PeerSubscriptionError as exc:
+            result = {
+                "error": "invalid_event_request",
+                "reason_code": exc.reason_code,
+                "phase": exc.phase,
+            }
+        except asyncio.TimeoutError:
+            result = {
+                "error": "invalid_event_request",
+                "reason_code": "request_timeout",
+                "phase": phase,
+            }
+        except (ValueError, TypeError, asyncio.LimitOverrunError):
+            result = {
+                "error": "invalid_event_request",
+                "reason_code": "invalid_argument",
+                "phase": phase,
+            }
         try:
             writer.write(json.dumps(result, ensure_ascii=False).encode() + b"\n")
             await writer.drain()

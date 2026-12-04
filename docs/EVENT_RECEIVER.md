@@ -113,3 +113,33 @@ the current message checkpoint and reconciles the registration window. This
 operation does not join chats or send messages. Added peers remain in the bound
 spool across restart; a different account cannot load that spool. Without this
 flag, the configured peer list remains fixed. Replies advertise `dynamic_peers`.
+
+A numeric peer absent from this dedicated session's entity cache can supply an
+optional `username_hint` in the same owner-only socket request:
+
+```json
+{"add_peer": 200003, "username_hint": "example_peer", "after_seq": 0}
+```
+
+This is a hint, not an identity or authorization substitute. The receiver first
+tries the numeric peer; only a cache-resolution failure permits resolving the
+hint through the **same guarded client/account**. Its resolved marked numeric ID
+must equal `add_peer` before any binding/checkpoint is written. URLs and malformed
+hints fail validation. Known bound peers remain idempotent. Ordinary one-argument
+subscription callbacks and existing socket clients retain their signatures.
+`username_bootstrap` advertises availability; callers must not send a hint to an
+older receiver that does not advertise it.
+
+Resolution is bounded to five seconds; the complete subscription request to eight.
+A caller performing registration must allow the subscription bound plus transport
+margin, then reconcile the same numeric peer/stream/cursor after a lost response.
+Cancellation during catch-up **after** committing a peer stops the receiver for
+normal supervised reconciliation; it must not claim a completed subscription.
+A successful subscription does not establish a consumer callback or a business
+outcome. Accept those separately with the existing consumer's idempotency guards.
+
+Legacy error `invalid_event_request` is retained. Additive `reason_code` and `phase`
+distinguish invalid arguments, waiter capacity, unavailable subscription, numeric
+resolution, identity mismatch and bounded timeouts. They contain fixed codes only,
+never underlying exception text, usernames, access hashes, paths or credentials.
+There is no automatic login, session copy, join or outbound operation.

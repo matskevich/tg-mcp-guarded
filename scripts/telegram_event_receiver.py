@@ -89,15 +89,26 @@ def event_payload(message, chat_id, kind="new_message"):
 
 def accepts_message(message, account_id, include_owner_outgoing=False):
     """Outgoing observation is opt-in and limited to the authenticated account."""
-    return not message.out or (include_owner_outgoing and message.sender_id == account_id)
+    return not message.out or (
+        include_owner_outgoing and message.sender_id == account_id
+    )
 
 
-async def reconcile(client, spool, peers, safe_call, include_owner_outgoing=False):
+async def reconcile(
+    client,
+    spool,
+    peers,
+    safe_call,
+    include_owner_outgoing=False,
+    *,
+    resolved_entities=None,
+):
     for peer in sorted(peers):
+        target = (resolved_entities or {}).get(peer, peer)
         cursor = spool.checkpoint(peer)
         if cursor is None:
             latest = await safe_call(
-                client.get_messages, peer, limit=1, operation_type="api"
+                client.get_messages, target, limit=1, operation_type="api"
             )
             spool.seed(peer, latest[0].id if latest else 0)
             continue
@@ -106,7 +117,7 @@ async def reconcile(client, spool, peers, safe_call, include_owner_outgoing=Fals
         for _ in range(11):
             rows = await safe_call(
                 client.get_messages,
-                peer,
+                target,
                 min_id=cursor,
                 reverse=True,
                 limit=100,
@@ -123,6 +134,39 @@ async def reconcile(client, spool, peers, safe_call, include_owner_outgoing=Fals
                 spool.append(event_payload(message, peer))
         if found:
             spool.advance_checkpoint(peer, max(message.id for message in found))
+
+
+async def subscribe_peer(
+    client,
+    spool,
+    peer,
+    safe_call,
+    fatal,
+    include_owner_outgoing=False,
+    *,
+    username_hint=None,
+):
+    """Caller holds the receiver registration lock; no alternate client/session."""
+    from tganalytics.infra.peer_subscription import resolve_peer
+
+    if peer in spool.peers:
+        return
+    entity = await resolve_peer(client, peer, safe_call, username_hint)
+    latest = await safe_call(client.get_messages, entity, limit=1, operation_type="api")
+    spool.add_peer(peer, latest[0].id if latest else 0)
+    try:
+        await reconcile(
+            client,
+            spool,
+            {peer},
+            safe_call,
+            include_owner_outgoing,
+            resolved_entities={peer: entity},
+        )
+    except (Exception, asyncio.CancelledError):
+        # Cancellation after committing the binding needs startup reconciliation.
+        fatal.set()
+        raise
 
 
 def transport_connected(client):
@@ -150,6 +194,7 @@ async def run(args):
     from tganalytics.infra.event_socket import EventSocket
     from tganalytics.infra.event_spool import EventSpool
     from tganalytics.infra.limiter import safe_call
+    from tganalytics.infra.peer_subscription import resolve_peer
     from tganalytics.infra.tele_client import get_client_for_session
 
     peers = set(args.peer)
@@ -159,32 +204,42 @@ async def run(args):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         allow_subscriptions = getattr(args, "allow_subscriptions", False)
         include_owner_outgoing = getattr(args, "include_owner_outgoing", False)
-        spool = EventSpool(args.state_dir / "events.sqlite3", args.account_id, peers,
-                           restore_peers=allow_subscriptions, include_owner_outgoing=include_owner_outgoing)
+        spool = EventSpool(
+            args.state_dir / "events.sqlite3",
+            args.account_id,
+            peers,
+            restore_peers=allow_subscriptions,
+            include_owner_outgoing=include_owner_outgoing,
+        )
         client = get_client_for_session(str(session))
         queue = asyncio.Queue(maxsize=5000)
         fatal = asyncio.Event()
         registration_lock = asyncio.Lock()
 
-        async def subscribe(peer):
+        async def subscribe(peer, username_hint=None):
             async with registration_lock:
-                if peer in peers:
-                    return
-                await safe_call(client.get_input_entity, peer, operation_type="api")
-                latest = await safe_call(client.get_messages, peer, limit=1, operation_type="api")
-                spool.add_peer(peer, latest[0].id if latest else 0)
-                try:
-                    await reconcile(client, spool, {peer}, safe_call, include_owner_outgoing)
-                except Exception:
-                    fatal.set()
-                    raise
+                await subscribe_peer(
+                    client,
+                    spool,
+                    peer,
+                    safe_call,
+                    fatal,
+                    include_owner_outgoing,
+                    username_hint=username_hint,
+                )
 
-        socket = EventSocket(spool, lambda: transport_connected(client),
-                             subscribe if allow_subscriptions else None,
-                             outgoing_sender_id=args.account_id if include_owner_outgoing else None)
+        socket = EventSocket(
+            spool,
+            lambda: transport_connected(client),
+            subscribe if allow_subscriptions else None,
+            outgoing_sender_id=args.account_id if include_owner_outgoing else None,
+            subscribe_hint=subscribe if allow_subscriptions else None,
+        )
 
         async def receive(event):
-            if event.chat_id in peers and accepts_message(event.message, args.account_id, include_owner_outgoing):
+            if event.chat_id in peers and accepts_message(
+                event.message, args.account_id, include_owner_outgoing
+            ):
                 kind = (
                     "edited_message"
                     if isinstance(event, events.MessageEdited.Event)
