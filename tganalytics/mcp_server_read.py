@@ -19,6 +19,7 @@ os.environ.setdefault("TG_SESSION_RUNTIME_MODE", "copy")
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp_server_common import MCPServerContext  # noqa: E402
+from mcp_read_reactions import register_reaction_reads  # noqa: E402
 
 from tganalytics.infra.limiter import get_rate_limiter, safe_call  # noqa: E402
 from tganalytics.infra.metrics import snapshot  # noqa: E402
@@ -397,6 +398,9 @@ async def tg_get_forum_topics(group: str, limit: int = 100) -> dict:
                         "closed": bool(getattr(t, "closed", False)),
                         "hidden": bool(getattr(t, "hidden", False)),
                         "pinned": bool(getattr(t, "pinned", False))} for t in topics]}
+
+
+register_reaction_reads(mcp, ctx, safe_call)
 
 
 if __name__ == "__main__":
